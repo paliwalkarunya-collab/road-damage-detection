@@ -18,12 +18,11 @@ Phone Camera + GPS -> FastAPI + YOLOv8s-seg -> Mask Severity & 10m GPS Dedup -> 
 
 | Dataset | Contents | Licence | Source |
 | :--- | :--- | :--- | :--- |
-| Potholes Detection Segmentation (Roboflow) | `pothole` masks (YOLOv8 ready) | CC BY 4.0 | https://universe.roboflow.com/project-uyrxf/potholes-detection-segmentation |
-| CRACK500 | Road crack photos with binary masks (500 images) | Research/Open (verified in T-02) | https://github.com/fyangneil/pavement-crack-detection |
-| DeepCrack | Road crack photos with binary masks (537 images) | Research/Open (verified in T-02) | https://github.com/yhlleo/DeepCrack |
+| Potholes Detection Segmentation (Roboflow) | `pothole` masks (~780 images, YOLOv8 ready) | CC BY 4.0 | https://universe.roboflow.com/project-uyrxf/potholes-detection-segmentation |
+| DeepCrack | Road crack photos with binary masks (537 images) | Non-commercial research & educational use | https://github.com/yhlleo/DeepCrack |
 
-- Nearly balanced 2-class dataset (~780 potholes vs 1,037 road cracks) using only real road/pavement photos.
-- Skipped CrackSeg9k (9,255 images) to avoid severe 10:1 class imbalance, and skipped Potholes & Roads because it includes an unnecessary `road` class.
+- Balanced 2-class road dataset (~780 potholes vs 537 cracks, ~59% / 41%).
+- Skipped CrackSeg9k (9,255 images) and CRACK500 (~3,368 patches) to avoid heavy crack imbalance, skipped Potholes & Roads (unneeded `road` class), and skipped Hugging Face pothole-segmentation (90 potholes) to keep the class ratio balanced.
 
 ## Model & Evaluation Results (Pending T-03)
 
