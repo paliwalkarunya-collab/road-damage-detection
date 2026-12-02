@@ -1,0 +1,10 @@
+{
+  "imgsz": 416,
+  "provider": "CPUExecutionProvider",
+  "warmup_runs": 5,
+  "benchmark_runs": 30,
+  "avg_ms": 55.47,
+  "p50_ms": 51.17,
+  "min_ms": 47.57,
+  "fps": 18.03
+}

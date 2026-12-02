@@ -36,3 +36,5 @@ INTERVIEW_PREP.md
 *.pt
 
 models/
+
+*.onnx
