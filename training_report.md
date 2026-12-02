@@ -79,4 +79,5 @@ Benchmark reproduced via [scripts/prepare_training_artifacts.py](scripts/prepare
 ### Model Weights
 - **Local PyTorch Checkpoint:** [models/yolov8s_seg_v1/best.pt](models/yolov8s_seg_v1/best.pt) (22.74 MB)
 - **Local Deployment ONNX (`416x416`):** [models/yolov8s_seg_v1/best_416.onnx](models/yolov8s_seg_v1/best_416.onnx) (45.09 MB)
-- **GitHub Release Download URL (`best.pt`):** `_Pending GitHub Release upload — https://github.com/paliwalkarunya-collab/road-damage-detection/releases/tag/v1.0_`
+- **GitHub Release Download URL (`best.pt`):** https://github.com/paliwalkarunya-collab/road-damage-detection/releases/download/v1.0.0/best.pt
+- **GitHub Release Download URL (`best_416.onnx`):** https://github.com/paliwalkarunya-collab/road-damage-detection/releases/download/v1.0.0/best_416.onnx

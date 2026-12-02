@@ -1,0 +1,17 @@
+.git/
+.venv/
+venv/
+env/
+data/
+models/
+notebooks/
+tests/
+runs/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.env
+INTERVIEW_PREP.md

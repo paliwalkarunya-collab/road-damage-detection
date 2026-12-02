@@ -1,3 +1,12 @@
+---
+title: Road Damage Detection
+sdk: gradio
+app_file: app.py
+suggested_hardware: zero-a10g
+short_description: Real-time YOLOv8s-seg pothole and crack detection
+license: mit
+---
+
 # Real-Time Pothole & Crack Detection System
 
 Real-time 2-class (`pothole`, `crack`) instance segmentation system using a live phone camera with GPS geotagging, mask-area severity grading, 10m GPS deduplication, an auto-updating map dashboard, image upload preview, and a FastAPI `/predict` API.
