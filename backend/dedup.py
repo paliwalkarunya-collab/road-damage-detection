@@ -6,7 +6,7 @@ import math
 import sqlite3
 import threading
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,12 +34,12 @@ def haversine_distance_m(lat1: float, lng1: float, lat2: float, lng2: float) -> 
 def _parse_utc_timestamp(ts_str: str | None = None) -> datetime:
     """Parse an ISO-8601 timestamp string or return current UTC time."""
     if not ts_str:
-        return datetime.now(UTC)
+        return datetime.now(timezone.utc)
     normalized = ts_str.strip().replace("Z", "+00:00")
     dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def select_primary_damage(detections: list[dict[str, Any]]) -> tuple[str, float]:

@@ -2,6 +2,7 @@
 title: Road Damage Detection
 sdk: gradio
 app_file: app.py
+python_version: "3.11"
 suggested_hardware: zero-a10g
 short_description: Real-time YOLOv8s-seg pothole and crack detection
 license: mit
