@@ -23,7 +23,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -40,6 +40,7 @@ DATA_DIR = REPO_ROOT / "data"
 SNAPSHOTS_DIR = DATA_DIR / "snapshots"
 DB_PATH = DATA_DIR / "reports.db"
 METRICS_DIR = REPO_ROOT / "docs" / "metrics"
+FRONTEND_DIR = REPO_ROOT / "frontend"
 
 
 class SyncReportRequest(BaseModel):
@@ -168,6 +169,27 @@ app.add_middleware(
 
 SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/snapshots", StaticFiles(directory=str(SNAPSHOTS_DIR)), name="snapshots")
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def serve_dashboard() -> FileResponse:
+    """Serve the live Leaflet map dashboard and image upload tester."""
+    index_path = FRONTEND_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Frontend dashboard not found.")
+    return FileResponse(index_path)
+
+
+@app.get("/camera", include_in_schema=False)
+@app.get("/camera/", include_in_schema=False)
+async def serve_camera() -> FileResponse:
+    """Serve the mobile live camera scanner UI."""
+    camera_path = FRONTEND_DIR / "camera.html"
+    if not camera_path.exists():
+        raise HTTPException(status_code=404, detail="Frontend camera scanner not found.")
+    return FileResponse(camera_path)
 
 
 @app.get("/health")

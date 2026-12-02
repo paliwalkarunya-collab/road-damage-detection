@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>RoadGuard CV — Live Camera Scanner</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body class="camera-body">
+    <main class="camera-viewport">
+      <!-- Mobile safeguard: autoplay playsinline muted prevents fullscreen native player hijacking -->
+      <video id="camera-video" autoplay playsinline muted></video>
+      <canvas id="mask-canvas"></canvas>
+
+      <!-- Dismissible Field Safety Banner -->
+      <div id="safety-banner" class="safety-banner" role="alert">
+        <div>
+          <strong>Field Safety Notice:</strong> Walk strictly on the footpath or side of the road,
+          stay alert to traffic, and never operate this scanner while driving or riding.
+        </div>
+        <button type="button" class="btn" id="dismiss-safety-btn">Got It</button>
+      </div>
+
+      <!-- Top HUD Chips -->
+      <div class="hud-top">
+        <div class="hud-pill-group">
+          <a href="/" class="hud-chip">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Dashboard</span>
+          </a>
+          <div class="hud-chip" id="ws-live-chip">
+            <span class="status-dot warn" id="ws-live-dot"></span>
+            <span id="ws-live-text">WS: Connecting</span>
+          </div>
+        </div>
+
+        <div class="hud-pill-group">
+          <button type="button" class="hud-chip offline-badge hidden" id="offline-sync-badge">
+            Pending Offline Sync (0)
+          </button>
+          <div class="hud-chip mono" id="gps-chip">GPS: Locating...</div>
+        </div>
+      </div>
+
+      <!-- Live Toast Stack -->
+      <div id="hud-toast-area" class="hud-toast-area" aria-live="polite"></div>
+
+      <!-- Camera Error Fallback Overlay -->
+      <div id="camera-error-overlay" class="camera-error-overlay hidden">
+        <div class="camera-error-card">
+          <h2>Camera Access Unavailable</h2>
+          <p id="camera-error-msg">
+            Rear camera access requires HTTPS (or localhost) and camera permission.
+          </p>
+          <div class="coord-helpers">
+            <button type="button" class="btn btn-accent active" id="retry-camera-btn">
+              Retry Camera
+            </button>
+            <a href="/" class="btn" style="text-decoration: none">Back to Map</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Translucent HUD Controls -->
+      <section class="hud-bottom" aria-label="Scanner Telemetry and Controls">
+        <div class="hud-stats-row mono">
+          <span>FPS: <strong id="hud-fps" style="color: var(--text-primary)">0.0</strong></span>
+          <span>Infer: <strong id="hud-ms" style="color: var(--text-primary)">0 ms</strong></span>
+          <span>Potholes: <strong id="hud-potholes" style="color: var(--sev-severe)">0</strong></span>
+          <span>Cracks: <strong id="hud-cracks" style="color: var(--accent-cyan)">0</strong></span>
+          <span class="badge none" id="hud-severity">none</span>
+        </div>
+
+        <div class="hud-controls-row">
+          <button type="button" class="hud-btn-primary paused" id="scan-toggle-btn">
+            Start Scan
+          </button>
+          <button type="button" class="hud-btn-secondary active" id="autoreport-btn">
+            Auto-Report: ON
+          </button>
+          <button type="button" class="hud-btn-secondary" id="offline-snap-btn">
+            Queue Snap
+          </button>
+          <label class="hud-slider-wrap" for="live-conf-slider">
+            <span>Conf</span>
+            <input
+              id="live-conf-slider"
+              class="range-input"
+              type="range"
+              min="0.15"
+              max="0.75"
+              step="0.05"
+              value="0.30"
+            />
+            <span class="mono" id="live-conf-val">0.30</span>
+          </label>
+        </div>
+      </section>
+    </main>
+
+    <script src="/static/camera.js"></script>
+  </body>
+</html>
