@@ -1,0 +1,329 @@
+"""Unit and integration tests for Ticket T-04 FastAPI backend, inference, and deduplication."""
+
+from __future__ import annotations
+
+import base64
+import io
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image
+
+import backend.app as app_module
+from backend.dedup import DeduplicationGuard, haversine_distance_m
+from backend.inference import RoadDamageDetector, compute_severity
+
+
+def _make_dummy_jpeg(width: int = 416, height: int = 416) -> bytes:
+    """Create a valid synthetic asphalt-colored JPEG byte payload."""
+    arr = np.full((height, width, 3), 90, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def test_haversine_distance_m() -> None:
+    assert haversine_distance_m(28.6139, 77.2090, 28.6139, 77.2090) == 0.0
+    # ~0.0001 deg latitude is ~11.12 meters
+    dist_small = haversine_distance_m(28.6139, 77.2090, 28.6140, 77.2090)
+    assert 10.5 <= dist_small <= 11.8
+
+
+def test_compute_severity_tiers() -> None:
+    assert compute_severity(0, 0, 0.0) == "none"
+    assert compute_severity(1, 1, 0.8) == "minor"
+    assert compute_severity(1, 1, 1.5) == "moderate"
+    assert compute_severity(2, 2, 5.0) == "moderate"
+    assert compute_severity(1, 1, 5.01) == "severe"
+    assert compute_severity(3, 3, 0.5) == "severe"
+
+
+def test_deduplication_guard_distance_and_cooldown(tmp_path: Path) -> None:
+    guard = DeduplicationGuard(
+        db_path=tmp_path / "reports.db",
+        snapshots_dir=tmp_path / "snapshots",
+        distance_m=12.0,
+        cooldown_sec=15.0,
+    )
+    img_bytes = _make_dummy_jpeg(160, 120)
+
+    first = guard.create_report_if_unique(
+        damage_type="pothole",
+        severity="moderate",
+        confidence=0.88,
+        area_pct=2.4,
+        pothole_count=1,
+        crack_count=0,
+        lat=28.61390,
+        lng=77.20900,
+        snapshot_builder=lambda: img_bytes,
+        timestamp="2026-12-02T10:00:00Z",
+    )
+    assert first is not None
+    assert first["damage_type"] == "pothole"
+    assert first["image_url"].startswith("/snapshots/")
+    assert (tmp_path / "snapshots" / Path(first["image_url"]).name).exists()
+
+    # ~5.5m away, same class -> suppressed
+    dup_same_cls = guard.create_report_if_unique(
+        damage_type="pothole",
+        severity="minor",
+        confidence=0.81,
+        area_pct=1.0,
+        pothole_count=1,
+        crack_count=0,
+        lat=28.61395,
+        lng=77.20900,
+        snapshot_builder=lambda: img_bytes,
+        timestamp="2026-12-02T10:00:25Z",
+    )
+    assert dup_same_cls is None
+
+    # ~5.5m away, different class ('crack') -> accepted
+    diff_cls = guard.create_report_if_unique(
+        damage_type="crack",
+        severity="minor",
+        confidence=0.72,
+        area_pct=0.6,
+        pothole_count=0,
+        crack_count=1,
+        lat=28.61395,
+        lng=77.20900,
+        snapshot_builder=lambda: img_bytes,
+        timestamp="2026-12-02T10:00:05Z",
+    )
+    assert diff_cls is not None
+
+    # ~22m away, same class ('pothole') -> accepted
+    far_pothole = guard.create_report_if_unique(
+        damage_type="pothole",
+        severity="severe",
+        confidence=0.92,
+        area_pct=6.2,
+        pothole_count=1,
+        crack_count=0,
+        lat=28.61410,
+        lng=77.20900,
+        snapshot_builder=lambda: img_bytes,
+        timestamp="2026-12-02T10:00:08Z",
+    )
+    assert far_pothole is not None
+
+    # Missing GPS within 15s cooldown -> suppressed; after 15s -> accepted
+    no_gps_dup = guard.create_report_if_unique(
+        damage_type="crack",
+        severity="minor",
+        confidence=0.65,
+        area_pct=0.4,
+        pothole_count=0,
+        crack_count=1,
+        lat=None,
+        lng=None,
+        snapshot_builder=lambda: img_bytes,
+        timestamp="2026-12-02T10:00:15Z",
+    )
+    assert no_gps_dup is None
+
+    no_gps_ok = guard.create_report_if_unique(
+        damage_type="crack",
+        severity="minor",
+        confidence=0.68,
+        area_pct=0.5,
+        pothole_count=0,
+        crack_count=1,
+        lat=None,
+        lng=None,
+        snapshot_builder=lambda: img_bytes,
+        timestamp="2026-12-02T10:00:25Z",
+    )
+    assert no_gps_ok is not None
+
+    listed = guard.list_reports()
+    assert len(listed) == 4
+    assert listed[0]["timestamp"] >= listed[-1]["timestamp"]
+
+    deleted = guard.clear_reports()
+    assert deleted == 4
+    assert guard.list_reports() == []
+    assert list((tmp_path / "snapshots").glob("*")) == []
+
+
+def test_detector_real_weights_and_snapshot() -> None:
+    detector = RoadDamageDetector()
+    assert detector.live_backend == "onnx"
+
+    jpeg_bytes = _make_dummy_jpeg(480, 360)
+    img_res = detector.predict_image(jpeg_bytes, conf=0.25, imgsz=640)
+    assert {"detections", "severity", "summary", "annotated_image_base64"} <= set(img_res)
+    assert base64.b64decode(img_res["annotated_image_base64"]).startswith(b"\xff\xd8")
+
+    live_res = detector.predict_live_frame(jpeg_bytes, conf=0.30)
+    assert "annotated_image_base64" not in live_res
+    assert {"polygons", "severity", "inference_ms"} <= set(live_res)
+
+    masked_jpg = detector.render_masked_snapshot(
+        jpeg_bytes,
+        [
+            {
+                "class_name": "pothole",
+                "confidence": 0.91,
+                "area_pct": 2.1,
+                "points": [[0.2, 0.2], [0.5, 0.2], [0.5, 0.5], [0.2, 0.5]],
+                "bbox_norm": [0.2, 0.2, 0.5, 0.5],
+            }
+        ],
+    )
+    assert masked_jpg.startswith(b"\xff\xd8")
+
+
+def test_api_endpoints_and_websockets(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "test_reports.db")
+    monkeypatch.setattr(app_module, "SNAPSHOTS_DIR", tmp_path / "snapshots")
+
+    jpeg_bytes = _make_dummy_jpeg(416, 416)
+    b64_frame = base64.b64encode(jpeg_bytes).decode("ascii")
+
+    with TestClient(app_module.app) as client:
+        health_resp = client.get("/health")
+        assert health_resp.status_code == 200
+        health_data = health_resp.json()
+        assert health_data["status"] == "ok"
+        assert health_data["classes"] == {"0": "pothole", "1": "crack"}
+
+        metrics_resp = client.get("/metrics")
+        assert metrics_resp.status_code == 200
+        metrics_data = metrics_resp.json()
+        assert metrics_data["overall"]["mask_map50"] == 0.724
+        assert metrics_data["onnx_cpu_benchmark"]["fps"] >= 5.0
+
+        # Invalid upload rejected with HTTP 400
+        bad_resp = client.post(
+            "/predict",
+            files={"file": ("notes.txt", b"not an image", "text/plain")},
+        )
+        assert bad_resp.status_code == 400
+
+        # Valid upload succeeds
+        ok_resp = client.post(
+            "/predict?conf=0.25&lat=28.6139&lng=77.2090",
+            files={"file": ("road.jpg", jpeg_bytes, "image/jpeg")},
+        )
+        assert ok_resp.status_code == 200
+        pred_data = ok_resp.json()
+        assert pred_data["coordinates"] == {"lat": 28.6139, "lng": 77.2090}
+        assert "annotated_image_base64" in pred_data
+
+        # Test 2-frame confirmation + dedup + dashboard broadcast using mocked live/image detections
+        sample_live_detection = {
+            "polygons": [
+                {
+                    "class_name": "pothole",
+                    "confidence": 0.90,
+                    "area_pct": 2.5,
+                    "bbox_norm": [0.2, 0.2, 0.5, 0.5],
+                    "points": [[0.2, 0.2], [0.5, 0.2], [0.5, 0.5], [0.2, 0.5]],
+                }
+            ],
+            "severity": "moderate",
+            "total_damage_pct": 2.5,
+            "pothole_count": 1,
+            "crack_count": 0,
+            "frame_size": {"width": 416, "height": 416},
+            "inference_ms": 12.0,
+        }
+        sample_image_detection = {
+            "detections": [
+                {
+                    "class_name": "crack",
+                    "confidence": 0.85,
+                    "area_pct": 1.1,
+                    "bbox": [50.0, 50.0, 200.0, 200.0],
+                    "polygon": [[0.12, 0.12], [0.48, 0.12], [0.48, 0.48]],
+                }
+            ],
+            "severity": "minor",
+            "summary": {
+                "pothole_count": 0,
+                "crack_count": 1,
+                "total_damage_pct": 1.1,
+                "severity": "minor",
+                "inference_ms": 20.0,
+            },
+            "annotated_image_base64": b64_frame,
+        }
+
+        detector = app_module.app.state.detector
+        with (
+            patch.object(detector, "predict_live_frame", return_value=sample_live_detection),
+            patch.object(detector, "predict_image", return_value=sample_image_detection),
+            client.websocket_connect("/ws/dashboard") as ws_dash,
+            client.websocket_connect("/ws/live") as ws_live,
+        ):
+            # Frame 1 -> not yet confirmed
+            ws_live.send_json({"frame": b64_frame, "lat": 28.6139, "lng": 77.2090})
+            msg1 = ws_live.receive_json()
+            assert msg1["confirmed"] is False
+            assert msg1["report_created"] is False
+
+            # Frame 2 -> confirmed & persisted & broadcast to dashboard
+            ws_live.send_json({"frame": b64_frame, "lat": 28.6139, "lng": 77.2090})
+            msg2 = ws_live.receive_json()
+            assert msg2["confirmed"] is True
+            assert msg2["report_created"] is True
+            assert msg2["dedup_skipped"] is False
+            assert msg2["report_id"] is not None
+
+            dash_event = ws_dash.receive_json()
+            assert dash_event["event"] == "new_report"
+            assert dash_event["report"]["id"] == msg2["report_id"]
+
+            # Frame 3 at same location -> confirmed but suppressed by DeduplicationGuard
+            ws_live.send_json({"frame": b64_frame, "lat": 28.6139, "lng": 77.2090})
+            msg3 = ws_live.receive_json()
+            assert msg3["confirmed"] is True
+            assert msg3["report_created"] is False
+            assert msg3["dedup_skipped"] is True
+
+            # Offline sync for a crack report -> accepted and broadcast
+            sync_resp = client.post(
+                "/reports/sync",
+                json={
+                    "image_base64": f"data:image/jpeg;base64,{b64_frame}",
+                    "lat": 28.6150,
+                    "lng": 77.2100,
+                    "timestamp": "2026-12-02T11:00:00Z",
+                },
+            )
+            assert sync_resp.status_code == 200
+            assert sync_resp.json()["accepted"] is True
+
+            dash_sync_event = ws_dash.receive_json()
+            assert dash_sync_event["event"] == "new_report"
+            assert dash_sync_event["report"]["damage_type"] == "crack"
+
+        # Check GET /reports and DELETE /reports
+        list_resp = client.get("/reports")
+        assert list_resp.status_code == 200
+        assert list_resp.json()["count"] == 2
+
+        del_resp = client.delete("/reports")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted_count"] == 2
+        assert client.get("/reports").json()["count"] == 0
+
+
+def test_missing_weights_returns_503(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "missing_reports.db")
+    monkeypatch.setattr(app_module, "SNAPSHOTS_DIR", tmp_path / "snapshots")
+    monkeypatch.setenv("PT_WEIGHTS_PATH", str(tmp_path / "nonexistent_best.pt"))
+    monkeypatch.setenv("ONNX_WEIGHTS_PATH", str(tmp_path / "nonexistent_best.onnx"))
+
+    with TestClient(app_module.app) as client:
+        assert client.get("/health").status_code == 503
+        resp = client.post(
+            "/predict",
+            files={"file": ("road.jpg", _make_dummy_jpeg(), "image/jpeg")},
+        )
+        assert resp.status_code == 503

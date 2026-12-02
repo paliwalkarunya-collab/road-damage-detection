@@ -1,0 +1,483 @@
+"""FastAPI backend for real-time road damage segmentation, WebSocket streaming, and GPS reporting."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import os
+from contextlib import asynccontextmanager
+from functools import partial
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import (
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from backend.dedup import DeduplicationGuard, select_primary_damage
+from backend.inference import (
+    CLASS_NAMES,
+    DEFAULT_ONNX_WEIGHTS,
+    DEFAULT_PT_WEIGHTS,
+    RoadDamageDetector,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = REPO_ROOT / "data"
+SNAPSHOTS_DIR = DATA_DIR / "snapshots"
+DB_PATH = DATA_DIR / "reports.db"
+METRICS_DIR = REPO_ROOT / "docs" / "metrics"
+
+
+class SyncReportRequest(BaseModel):
+    """Offline-queued mobile detection payload submitted when connectivity returns."""
+
+    image_base64: str = Field(..., min_length=1)
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    timestamp: str | None = Field(default=None)
+    conf: float = Field(default=0.25, ge=0.01, le=1.0)
+
+
+class ConnectionManager:
+    """Tracks active dashboard WebSocket connections and broadcasts new report events."""
+
+    def __init__(self) -> None:
+        self._connections: set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self._connections.add(websocket)
+
+    async def disconnect(self, websocket: WebSocket) -> None:
+        async with self._lock:
+            self._connections.discard(websocket)
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            targets = list(self._connections)
+        dead: list[WebSocket] = []
+        for ws in targets:
+            try:
+                await ws.send_json(payload)
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                dead.append(ws)
+        if dead:
+            async with self._lock:
+                for ws in dead:
+                    self._connections.discard(ws)
+
+
+def _decode_base64_image(raw_b64: str) -> bytes:
+    """Decode raw or data-URL-prefixed base64 image text into raw bytes."""
+    cleaned = raw_b64.strip()
+    if "," in cleaned and cleaned.lower().startswith("data:"):
+        cleaned = cleaned.split(",", 1)[1]
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 image payload.") from exc
+    if not decoded:
+        raise ValueError("Empty base64 image payload.")
+    return decoded
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _get_detector(app_instance: FastAPI) -> RoadDamageDetector:
+    detector: RoadDamageDetector | None = getattr(app_instance.state, "detector", None)
+    if detector is None:
+        reason = getattr(
+            app_instance.state,
+            "detector_error",
+            "Model weights are missing or failed to load.",
+        )
+        raise HTTPException(status_code=503, detail=reason)
+    return detector
+
+
+def _get_guard(app_instance: FastAPI) -> DeduplicationGuard:
+    guard: DeduplicationGuard | None = getattr(app_instance.state, "guard", None)
+    if guard is None:
+        raise HTTPException(status_code=503, detail="Report persistence store is not initialized.")
+    return guard
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    """Initialize SQLite persistence, snapshots directory, and YOLO models once at startup."""
+    SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    app_instance.state.guard = DeduplicationGuard(
+        db_path=DB_PATH,
+        snapshots_dir=SNAPSHOTS_DIR,
+    )
+    app_instance.state.dashboard_manager = ConnectionManager()
+
+    pt_path = Path(os.environ.get("PT_WEIGHTS_PATH", str(DEFAULT_PT_WEIGHTS)))
+    onnx_path = Path(os.environ.get("ONNX_WEIGHTS_PATH", str(DEFAULT_ONNX_WEIGHTS)))
+
+    try:
+        app_instance.state.detector = await asyncio.to_thread(
+            RoadDamageDetector,
+            pt_path,
+            onnx_path,
+        )
+        app_instance.state.detector_error = None
+    except FileNotFoundError as exc:
+        app_instance.state.detector = None
+        app_instance.state.detector_error = str(exc)
+    except (OSError, RuntimeError, ValueError) as exc:
+        app_instance.state.detector = None
+        app_instance.state.detector_error = f"Failed to load model weights: {exc}"
+
+    yield
+
+
+app = FastAPI(
+    title="Real-Time Pothole & Crack Detection API",
+    version="1.0.0",
+    description="YOLOv8s-seg inference, live phone WebSocket streaming, and GPS deduplicated reporting.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/snapshots", StaticFiles(directory=str(SNAPSHOTS_DIR)), name="snapshots")
+
+
+@app.get("/health")
+async def health() -> JSONResponse:
+    """Report service health, loaded model paths, and active class mapping."""
+    detector: RoadDamageDetector | None = getattr(app.state, "detector", None)
+    if detector is None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unavailable",
+                "detail": getattr(app.state, "detector_error", "Model weights not loaded."),
+                "models": {},
+                "classes": {str(k): v for k, v in CLASS_NAMES.items()},
+            },
+        )
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "ok",
+            "models": {
+                "image_model": detector.pt_weights_path.name,
+                "live_model": (
+                    detector.onnx_weights_path.name
+                    if detector.live_backend == "onnx"
+                    else detector.pt_weights_path.name
+                ),
+                "live_backend": detector.live_backend,
+            },
+            "classes": {str(k): v for k, v in detector.class_names.items()},
+        },
+    )
+
+
+@app.get("/metrics")
+async def get_metrics() -> dict[str, Any]:
+    """Return stored test-set evaluation metrics and CPU ONNX benchmark results."""
+    v1_metrics = _read_json_if_exists(METRICS_DIR / "v1_test_metrics.json")
+    if v1_metrics is None:
+        raise HTTPException(status_code=404, detail="docs/metrics/v1_test_metrics.json not found.")
+
+    payload: dict[str, Any] = dict(v1_metrics)
+    payload["v1"] = v1_metrics
+
+    v2_metrics = _read_json_if_exists(METRICS_DIR / "v2_test_metrics.json")
+    if v2_metrics is not None:
+        payload["v2"] = v2_metrics
+
+    onnx_bench = _read_json_if_exists(METRICS_DIR / "onnx_cpu_benchmark.json")
+    if onnx_bench is not None:
+        payload["onnx_cpu_benchmark"] = onnx_bench
+
+    return payload
+
+
+@app.post("/predict")
+async def predict(
+    request: Request,
+    file: Annotated[UploadFile, File(...)],
+    conf: Annotated[float, Query(ge=0.01, le=1.0)] = 0.25,
+    lat: Annotated[float | None, Query(ge=-90.0, le=90.0)] = None,
+    lng: Annotated[float | None, Query(ge=-180.0, le=180.0)] = None,
+) -> dict[str, Any]:
+    """Run high-resolution 640px segmentation on an uploaded image."""
+    detector = _get_detector(app)
+
+    if file.content_type and not (
+        file.content_type.startswith("image/")
+        or file.content_type == "application/octet-stream"
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported content type '{file.content_type}'. Upload an image file.",
+        )
+
+    # Also honor multipart form overrides if query params were omitted
+    form_data = await request.form()
+    if "conf" not in request.query_params and form_data.get("conf") is not None:
+        try:
+            conf = float(str(form_data["conf"]))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid 'conf' form value.") from exc
+    if lat is None and form_data.get("lat") is not None:
+        try:
+            lat = float(str(form_data["lat"]))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid 'lat' form value.") from exc
+    if lng is None and form_data.get("lng") is not None:
+        try:
+            lng = float(str(form_data["lng"]))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid 'lng' form value.") from exc
+
+    image_bytes = await file.read()
+    try:
+        result = await asyncio.to_thread(detector.predict_image, image_bytes, conf, 640)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "detections": result["detections"],
+        "severity": result["severity"],
+        "summary": result["summary"],
+        "coordinates": {"lat": lat, "lng": lng},
+        "annotated_image_base64": result["annotated_image_base64"],
+    }
+
+
+@app.websocket("/ws/live")
+async def ws_live(websocket: WebSocket) -> None:
+    """Stream live camera frames, return fast 416px polygons, and log confirmed GPS reports."""
+    await websocket.accept()
+
+    detector: RoadDamageDetector | None = getattr(app.state, "detector", None)
+    if detector is None:
+        await websocket.send_json(
+            {
+                "error": getattr(app.state, "detector_error", "Model weights not loaded."),
+                "status": 503,
+            }
+        )
+        await websocket.close(code=1013)
+        return
+
+    guard = _get_guard(app)
+    dashboard_manager: ConnectionManager = app.state.dashboard_manager
+
+    # Per-connection 2-consecutive-frame confirmation buffer
+    consecutive_class: str | None = None
+    consecutive_count = 0
+
+    try:
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+
+            lat: float | None = None
+            lng: float | None = None
+            conf = 0.30
+            auto_report = True
+
+            try:
+                if message.get("bytes") is not None:
+                    frame_bytes = message["bytes"]
+                elif message.get("text") is not None:
+                    payload = json.loads(message["text"])
+                    raw_b64 = payload.get("frame") or payload.get("image") or payload.get("image_base64")
+                    if not raw_b64:
+                        await websocket.send_json({"error": "Missing base64 'frame' field."})
+                        continue
+                    frame_bytes = _decode_base64_image(str(raw_b64))
+                    lat = float(payload["lat"]) if payload.get("lat") is not None else None
+                    lng = float(payload["lng"]) if payload.get("lng") is not None else None
+                    conf = float(payload.get("conf", 0.30))
+                    auto_report = bool(payload.get("auto_report", True))
+                else:
+                    continue
+
+                live_res = await asyncio.to_thread(detector.predict_live_frame, frame_bytes, conf)
+            except (ValueError, json.JSONDecodeError, TypeError) as exc:
+                await websocket.send_json({"error": str(exc)})
+                continue
+
+            polygons = live_res["polygons"]
+            if not polygons:
+                consecutive_class = None
+                consecutive_count = 0
+                confirmed = False
+            else:
+                primary_cls, primary_conf = select_primary_damage(polygons)
+                if primary_cls == consecutive_class:
+                    consecutive_count += 1
+                else:
+                    consecutive_class = primary_cls
+                    consecutive_count = 1
+                confirmed = consecutive_count >= 2
+
+            report_created = False
+            report_id: int | None = None
+            dedup_skipped = False
+            created_report: dict[str, Any] | None = None
+
+            if confirmed and auto_report and polygons:
+                primary_cls, primary_conf = select_primary_damage(polygons)
+                snapshot_fn = partial(detector.render_masked_snapshot, frame_bytes, polygons)
+
+                created_report = await asyncio.to_thread(
+                    guard.create_report_if_unique,
+                    primary_cls,
+                    live_res["severity"],
+                    primary_conf,
+                    live_res["total_damage_pct"],
+                    live_res["pothole_count"],
+                    live_res["crack_count"],
+                    lat,
+                    lng,
+                    snapshot_fn,
+                    None,
+                )
+                if created_report is not None:
+                    report_created = True
+                    report_id = int(created_report["id"])
+                    await dashboard_manager.broadcast(
+                        {"event": "new_report", "report": created_report}
+                    )
+                else:
+                    dedup_skipped = True
+
+            await websocket.send_json(
+                {
+                    **live_res,
+                    "confirmed": confirmed,
+                    "consecutive_count": consecutive_count,
+                    "report_created": report_created,
+                    "report_id": report_id,
+                    "dedup_skipped": dedup_skipped,
+                    "report": created_report,
+                }
+            )
+    except WebSocketDisconnect:
+        pass
+
+
+@app.post("/reports/sync")
+async def sync_offline_report(payload: SyncReportRequest) -> dict[str, Any]:
+    """Process an offline-queued mobile image + GPS report when connectivity returns."""
+    detector = _get_detector(app)
+    guard = _get_guard(app)
+    dashboard_manager: ConnectionManager = app.state.dashboard_manager
+
+    try:
+        frame_bytes = _decode_base64_image(payload.image_base64)
+        pred = await asyncio.to_thread(detector.predict_image, frame_bytes, payload.conf, 640)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    detections = pred["detections"]
+    if not detections:
+        return {
+            "accepted": False,
+            "reason": "no_damage_detected",
+            "dedup_skipped": False,
+            "report": None,
+        }
+
+    primary_cls, primary_conf = select_primary_damage(detections)
+    summary = pred["summary"]
+
+    def _build_snapshot() -> bytes:
+        return base64.b64decode(pred["annotated_image_base64"])
+
+    created_report = await asyncio.to_thread(
+        guard.create_report_if_unique,
+        primary_cls,
+        summary["severity"],
+        primary_conf,
+        summary["total_damage_pct"],
+        summary["pothole_count"],
+        summary["crack_count"],
+        payload.lat,
+        payload.lng,
+        _build_snapshot,
+        payload.timestamp,
+    )
+
+    if created_report is None:
+        return {
+            "accepted": False,
+            "reason": "duplicate_suppressed",
+            "dedup_skipped": True,
+            "report": None,
+        }
+
+    await dashboard_manager.broadcast({"event": "new_report", "report": created_report})
+    return {
+        "accepted": True,
+        "dedup_skipped": False,
+        "report": created_report,
+    }
+
+
+@app.get("/reports")
+async def list_reports() -> dict[str, Any]:
+    """Return all saved road damage reports ordered newest first."""
+    guard = _get_guard(app)
+    reports = await asyncio.to_thread(guard.list_reports)
+    return {"reports": reports, "count": len(reports)}
+
+
+@app.delete("/reports")
+async def delete_reports() -> dict[str, Any]:
+    """Clear all saved reports and snapshots (e.g., before starting a new road test)."""
+    guard = _get_guard(app)
+    dashboard_manager: ConnectionManager = app.state.dashboard_manager
+    deleted_count = await asyncio.to_thread(guard.clear_reports)
+    await dashboard_manager.broadcast({"event": "reports_cleared"})
+    return {"status": "cleared", "deleted_count": deleted_count}
+
+
+@app.websocket("/ws/dashboard")
+async def ws_dashboard(websocket: WebSocket) -> None:
+    """Real-time WebSocket feed pushing newly created defect reports to dashboards."""
+    manager: ConnectionManager = app.state.dashboard_manager
+    await manager.connect(websocket)
+    try:
+        while True:
+            msg = await websocket.receive_text()
+            if msg.strip().lower() == "ping":
+                await websocket.send_text("pong")
+    except (WebSocketDisconnect, RuntimeError, OSError):
+        await manager.disconnect(websocket)
