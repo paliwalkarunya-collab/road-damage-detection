@@ -32,3 +32,7 @@ app/uploads/
 INTERVIEW_PREP.md
 
 # Note: models/best.pt and all files inside training_artifacts/ MUST stay tracked by Git.
+
+*.pt
+
+models/
