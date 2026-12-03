@@ -12,7 +12,7 @@ This checklist tracks all functional, modeling, deployment, and documentation re
 - [x] `training_report.md` — Datasets & licenses, model/training setup, augmentations, per-class metrics table, inference speed, and weights link.
 - [x] `docs/metrics/results.png` — Training and validation loss / mAP curves.
 - [x] `docs/metrics/confusion_matrix.png` — Normalized confusion matrix from evaluation.
-- [ ] `docs/metrics/val_predictions.jpg` — 2x3 annotated mask prediction collage on sample test/val road images (run `scripts/prepare_training_artifacts.py --images-dir <path>` or export from notebook Cell 4).
+- [x] `docs/metrics/val_predictions.jpg` — 2x3 annotated mask prediction collage on sample road images ([generate_val_predictions.py](scripts/generate_val_predictions.py)).
 - [x] `models/yolov8s_seg_v1/best.pt` — Trained PyTorch checkpoint (plus `best_416.onnx` for fast CPU streaming and GitHub Release link).
 
 ## 3. Real-Time Pipeline, Backend & Dashboard (Upcoming Tickets)

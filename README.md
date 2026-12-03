@@ -10,19 +10,35 @@ license: mit
 
 # Real-Time Pothole & Crack Detection System
 
-Real-time 2-class (`pothole`, `crack`) instance segmentation system using a live phone camera with GPS geotagging, mask-area severity grading, 10m GPS deduplication, an auto-updating map dashboard, image upload preview, and a FastAPI `/predict` API.
+Real-time 2-class (`pothole`, `crack`) instance segmentation system combining a mobile live camera scanner with GPS geotagging, mask-area severity grading, spatiotemporal duplicate suppression, WebSocket map updates, offline sync queueing, and a FastAPI `/predict` REST API.
 
-## Live Links & Demo Video
+## Live Deployment Links
 
-- **Live Dashboard URL:** _Pending deployment_
-- **`/predict` API Docs URL:** _Pending deployment_
-- **3–5 Min Real Road Test Demo Video:** _Pending T-08_
+| Resource | URL |
+| :--- | :--- |
+| **Live Map Dashboard & Upload Tester (`/`)** | https://karu12-road-damage-detection.hf.space/ |
+| **Mobile Live Camera Scanner (`/camera`)** | https://karu12-road-damage-detection.hf.space/camera |
+| **FastAPI Swagger API Docs (`/docs`)** | https://karu12-road-damage-detection.hf.space/docs |
+| **Health Check (`/health`)** | https://karu12-road-damage-detection.hf.space/health |
+| **Hugging Face Space** | https://huggingface.co/spaces/KARU12/road-damage-detection |
 
 ## System Architecture
 
 ```text
-Phone Camera + GPS -> FastAPI + YOLOv8s-seg -> Mask Severity & 10m GPS Dedup -> SQLite -> Auto-Updating Leaflet Map Dashboard (2s polling)
+Phone Camera (/camera) + GPS
+  │  416×416 JPEG frames over WS /ws/live (in-flight lock >= 5 FPS)
+  ▼
+FastAPI Backend (backend/app.py)
+  ├─► Live Stream: YOLOv8s-seg ONNX (best_416.onnx, CPU) ──► Lightweight Polygon JSON ──► Canvas Overlay
+  ├─► 2-Frame Confirmation + DeduplicationGuard (12 m Haversine / 15 s cooldown) ──► SQLite + Masked Snapshots
+  ├─► Offline Queue Flush (POST /reports/sync) & Image Tester (POST /predict, best.pt CPU @ 640px)
+  ▼
+Live Dashboard (/, Leaflet 1.9.4 + Vanilla HTML/CSS/JS)
+  └─► Hydrates via GET /reports + real-time pin updates via WS /ws/dashboard + Road Health Polylines
 ```
+
+- **Frontend:** Vanilla HTML/CSS/JS with Leaflet 1.9.4 CDN (no Node/npm build step), severity-colored pins (`minor` `< 1.5%`, `moderate` `1.5%–5.0%`, `severe` `> 5.0%` or `>= 3` potholes), toggleable Road Health corridor polylines, CSV/JSON export, and mobile safeguards (`autoplay playsinline muted`, `navigator.wakeLock`, `100dvh`, `localStorage` offline queue).
+- **Backend:** FastAPI + Uvicorn serving static assets, `POST /predict`, `GET/DELETE /reports`, `POST /reports/sync`, `GET /health`, `GET /metrics`, `WS /ws/live`, and `WS /ws/dashboard`.
 
 ## Datasets & Licences
 
@@ -31,49 +47,65 @@ Phone Camera + GPS -> FastAPI + YOLOv8s-seg -> Mask Severity & 10m GPS Dedup -> 
 | Potholes Detection Segmentation (Roboflow) | `pothole` masks (~780 images, YOLOv8 ready) | CC BY 4.0 | https://universe.roboflow.com/project-uyrxf/potholes-detection-segmentation |
 | DeepCrack | Road crack photos with binary masks (537 images) | Non-commercial research & educational use | https://github.com/yhlleo/DeepCrack |
 
-- Balanced 2-class road dataset (~780 potholes vs 537 cracks, ~59% / 41%).
-- Skipped CrackSeg9k (9,255 images) and CRACK500 (~3,368 patches) to avoid heavy crack imbalance, skipped Potholes & Roads (unneeded `road` class), and skipped Hugging Face pothole-segmentation (90 potholes) to keep the class ratio balanced.
+- Balanced 2-class road dataset (~780 potholes vs 537 cracks, ~59% / 41%) unified, MD5-deduplicated, and stratified `70% train / 20% val / 10% test` *before* augmentation ([01_dataset_prep.ipynb](notebooks/01_dataset_prep.ipynb)).
 
-## Model & Evaluation Results (Pending T-03)
+## Model Performance
 
-| Class | Mask mAP@50 | Mask mAP@50-95 |
-| :--- | :--- | :--- |
-| `pothole` | | |
-| `crack` | | |
-| **Overall** | | |
+Evaluated once on the held-out `10%` test split (`YOLOv8s-seg v1`, `imgsz=640`, see [docs/metrics/v1_test_metrics.json](docs/metrics/v1_test_metrics.json)):
 
-- **Inference FPS:** _Pending T-03_
-- **Training Report:** [training_artifacts/training_report.md](training_artifacts/training_report.md) _(Pending T-03)_
+| Class | Mask mAP@50 | Mask mAP@50-95 | Box mAP@50 | Precision | Recall |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `pothole` | 0.9077 | 0.5992 | 0.9053 | 0.8972 | 0.8304 |
+| `crack` | 0.5402 | 0.2101 | 0.6218 | 0.6590 | 0.4934 |
+| **Overall** | **0.7240** | **0.4047** | **0.7636** | **0.7781** | **0.6619** |
 
-## Real Road Test Results (Pending T-08)
+- **Inference Speed:**
+  - **Kaggle T4 GPU (`best.pt`, `640×640`):** **62.93 FPS** (`15.89 ms/img`)
+  - **Local CPU ONNX Runtime (`best_416.onnx`, `416×416`, i7-12700H):** **18.03 FPS** (`55.47 ms/img` avg, [docs/metrics/onnx_cpu_benchmark.json](docs/metrics/onnx_cpu_benchmark.json))
+- **Reports & Visuals:**
+  - Full Training & Ablation Report: [training_report.md](training_report.md)
+  - Sample Validation Predictions Grid: [docs/metrics/val_predictions.jpg](docs/metrics/val_predictions.jpg)
+  - Training Curves & Confusion Matrix: [docs/metrics/results.png](docs/metrics/results.png) · [docs/metrics/confusion_matrix.png](docs/metrics/confusion_matrix.png)
+
+## Demo Video & Road Test Results
+
+- **3–5 Min Daytime Road Walk Video (`>= 500 m`):** _Pending road walk recording_
+- **Live Map Screenshot:** _Pending road walk capture_
+- **Distance Walked:** _Pending (`>= 500 m`)_
 
 | Class | Actual Count | Detected | Missed | False Alerts |
-| :--- | :--- | :--- | :--- | :--- |
+| :--- | :---: | :---: | :---: | :---: |
 | `pothole` | | | | |
 | `crack` | | | | |
 
-- **Distance Walked (>= 500m):** _Pending T-08_
+## Local Setup & Docker
 
-## Local Setup
+### Run Locally (Python)
 
-1. Create and activate a virtual environment:
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS / Linux: source .venv/bin/activate
+pip install -r requirements.txt
 
-   ```bash
-   python -m venv .venv
-   # Windows
-   .venv\Scripts\activate
-   # macOS / Linux
-   source .venv/bin/activate
-   ```
+# Download trained weights (best.pt + best_416.onnx) from GitHub Release v1.0.0
+python scripts/download_models.py
 
-2. Install dependencies:
+# Start FastAPI server (or run `python app.py`)
+uvicorn backend.app:app --host 0.0.0.0 --port 7860
+```
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+Run tests locally:
 
-3. Start the FastAPI server:
+```bash
+pytest tests/ -v
+```
 
-   ```bash
-   uvicorn app.main:app --reload
-   ```
+### Run via Docker
+
+```bash
+docker build -t road-damage-detection .
+docker run -p 7860:7860 road-damage-detection
+```
+
+Open http://localhost:7860 for the dashboard and http://localhost:7860/camera for the scanner. See [docs/deploy_hf_spaces.md](docs/deploy_hf_spaces.md) for Hugging Face Spaces deployment steps.
