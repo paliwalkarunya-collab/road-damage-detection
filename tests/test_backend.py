@@ -327,3 +327,43 @@ def test_missing_weights_returns_503(tmp_path: Path, monkeypatch) -> None:
             files={"file": ("road.jpg", _make_dummy_jpeg(), "image/jpeg")},
         )
         assert resp.status_code == 503
+
+
+def test_zerogpu_forces_cpu_and_handles_large_and_corrupt_exif_images(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "demo/road-damage-detection")
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+
+    detector = RoadDamageDetector()
+    assert detector.pt_device == "cpu"
+    assert detector.live_device == "cpu"
+
+    # Build oversized 2000x1500 JPEG with malformed EXIF tag bytes
+    large_arr = np.full((1500, 2000, 3), 110, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(large_arr, mode="RGB").save(buf, format="JPEG", quality=80, exif=b"Exif\x00\x00BAD")
+    res = detector.predict_image(buf.getvalue(), conf=0.25, imgsz=640)
+    assert res["severity"] in {"none", "minor", "moderate", "severe"}
+
+    # Unhandled inference failure returns JSON {"detail": ...} instead of plain text
+    monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "err_reports.db")
+    monkeypatch.setattr(app_module, "SNAPSHOTS_DIR", tmp_path / "snapshots")
+    monkeypatch.delenv("SPACE_ID", raising=False)
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+
+    with (
+        TestClient(app_module.app, raise_server_exceptions=False) as client,
+        patch.object(
+            RoadDamageDetector,
+            "predict_image",
+            side_effect=RuntimeError("simulated backend error"),
+        ),
+    ):
+        err_resp = client.post(
+            "/predict",
+            files={"file": ("road.jpg", _make_dummy_jpeg(), "image/jpeg")},
+        )
+        assert err_resp.status_code == 500
+        assert err_resp.headers["content-type"].startswith("application/json")
+        assert "simulated backend error" in err_resp.json()["detail"]

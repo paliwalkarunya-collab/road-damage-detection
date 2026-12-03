@@ -6,12 +6,14 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
 
+import cv2
 from fastapi import (
     FastAPI,
     File,
@@ -41,6 +43,7 @@ SNAPSHOTS_DIR = DATA_DIR / "snapshots"
 DB_PATH = DATA_DIR / "reports.db"
 METRICS_DIR = REPO_ROOT / "docs" / "metrics"
 FRONTEND_DIR = REPO_ROOT / "frontend"
+logger = logging.getLogger(__name__)
 
 
 class SyncReportRequest(BaseModel):
@@ -167,6 +170,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """Ensure unexpected server failures return JSON instead of plain-text 500 pages."""
+    logger.exception("Unhandled server exception", exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": f"Internal server error: {exc}"})
+
 SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/snapshots", StaticFiles(directory=str(SNAPSHOTS_DIR)), name="snapshots")
 if FRONTEND_DIR.exists():
@@ -248,7 +258,6 @@ async def get_metrics() -> dict[str, Any]:
 
 @app.post("/predict")
 async def predict(
-    request: Request,
     file: Annotated[UploadFile, File(...)],
     conf: Annotated[float, Query(ge=0.01, le=1.0)] = 0.25,
     lat: Annotated[float | None, Query(ge=-90.0, le=90.0)] = None,
@@ -266,29 +275,14 @@ async def predict(
             detail=f"Unsupported content type '{file.content_type}'. Upload an image file.",
         )
 
-    # Also honor multipart form overrides if query params were omitted
-    form_data = await request.form()
-    if "conf" not in request.query_params and form_data.get("conf") is not None:
-        try:
-            conf = float(str(form_data["conf"]))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="Invalid 'conf' form value.") from exc
-    if lat is None and form_data.get("lat") is not None:
-        try:
-            lat = float(str(form_data["lat"]))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="Invalid 'lat' form value.") from exc
-    if lng is None and form_data.get("lng") is not None:
-        try:
-            lng = float(str(form_data["lng"]))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="Invalid 'lng' form value.") from exc
-
     image_bytes = await file.read()
     try:
         result = await asyncio.to_thread(detector.predict_image, image_bytes, conf, 640)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (RuntimeError, cv2.error, OSError, MemoryError) as exc:
+        logger.exception("Image prediction failed")
+        raise HTTPException(status_code=500, detail=f"Inference failed: {exc}") from exc
 
     return {
         "detections": result["detections"],

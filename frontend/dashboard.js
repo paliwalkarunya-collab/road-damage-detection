@@ -538,9 +538,19 @@
         method: "POST",
         body: formData,
       });
-      const data = await resp.json();
+      const rawText = await resp.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
       if (!resp.ok) {
-        throw new Error(data.detail || `Prediction failed (HTTP ${resp.status})`);
+        const fallbackMsg = rawText ? rawText.slice(0, 180) : `HTTP ${resp.status}`;
+        throw new Error(data?.detail || `Prediction failed (HTTP ${resp.status}): ${fallbackMsg}`);
+      }
+      if (!data) {
+        throw new Error("Prediction failed: server returned an empty response.");
       }
 
       const sev = data.severity || "none";

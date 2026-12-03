@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import io
+import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+import torch
 from PIL import Image, ImageOps, UnidentifiedImageError
 from ultralytics import YOLO
 
@@ -49,17 +52,33 @@ def _decode_image_bytes(image_bytes: bytes, apply_exif: bool = True) -> np.ndarr
     if apply_exif:
         try:
             with Image.open(io.BytesIO(image_bytes)) as pil_img:
-                pil_img = ImageOps.exif_transpose(pil_img)
+                try:
+                    pil_img = ImageOps.exif_transpose(pil_img)
+                except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError):
+                    pass
                 rgb_img = pil_img.convert("RGB")
                 return cv2.cvtColor(np.array(rgb_img), cv2.COLOR_RGB2BGR)
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise ValueError("Uploaded file is not a valid image.") from exc
+        except (UnidentifiedImageError, OSError, ValueError, SyntaxError, TypeError):
+            # Fall back to OpenCV decoder before rejecting payload
+            pass
 
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
     bgr_img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if bgr_img is None or bgr_img.size == 0:
-        raise ValueError("Frame bytes could not be decoded as an image.")
+        raise ValueError("Uploaded file is not a valid image.")
     return bgr_img
+
+
+def _resize_if_oversized(bgr_img: np.ndarray, max_side: int = 1600) -> np.ndarray:
+    """Downscale high-megapixel phone uploads to keep retina_masks memory bounded on CPU."""
+    h, w = bgr_img.shape[:2]
+    longest = max(h, w)
+    if longest <= max_side:
+        return bgr_img
+    scale = max_side / float(longest)
+    new_w = max(1, round(w * scale))
+    new_h = max(1, round(h * scale))
+    return cv2.resize(bgr_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
 
 def _simplify_normalized_polygon(
@@ -181,12 +200,24 @@ class RoadDamageDetector:
         self.pt_model = YOLO(str(self.pt_weights_path), task="segment")
         self._pt_lock = threading.Lock()
 
+        # On Hugging Face ZeroGPU spaces, `spaces` patches torch.cuda.is_available() outside
+        # @spaces.GPU handlers; pin CPU unless an explicit real non-ZeroGPU CUDA device exists.
+        explicit_device = os.environ.get("INFERENCE_DEVICE", "").strip()
+        if explicit_device:
+            self.pt_device = explicit_device
+        elif os.environ.get("SPACE_ID") or "spaces" in sys.modules or not torch.cuda.is_available():
+            self.pt_device = "cpu"
+        else:
+            self.pt_device = "0"
+
         if self.onnx_weights_path.exists():
             self.live_model = YOLO(str(self.onnx_weights_path), task="segment")
             self.live_backend = "onnx"
+            self.live_device = "cpu"
         else:
             self.live_model = self.pt_model
             self.live_backend = "pytorch_fallback"
+            self.live_device = self.pt_device
         self._live_lock = self._pt_lock if self.live_model is self.pt_model else threading.Lock()
 
         self.class_names = dict(CLASS_NAMES)
@@ -200,7 +231,7 @@ class RoadDamageDetector:
         imgsz: int = 640,
     ) -> dict[str, Any]:
         """Run high-resolution segmentation on an uploaded image and return detections + base64 overlay."""
-        bgr_img = _decode_image_bytes(image_bytes, apply_exif=True)
+        bgr_img = _resize_if_oversized(_decode_image_bytes(image_bytes, apply_exif=True))
         h, w = bgr_img.shape[:2]
         total_pixels = float(h * w)
 
@@ -210,6 +241,7 @@ class RoadDamageDetector:
                 source=bgr_img,
                 conf=conf,
                 imgsz=imgsz,
+                device=self.pt_device,
                 retina_masks=True,
                 verbose=False,
             )[0]
@@ -299,6 +331,7 @@ class RoadDamageDetector:
                 source=bgr_img,
                 conf=conf,
                 imgsz=416,
+                device=self.live_device,
                 retina_masks=False,
                 verbose=False,
             )[0]
