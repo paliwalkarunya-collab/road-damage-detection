@@ -274,6 +274,7 @@ async def health() -> JSONResponse:
                 "detail": getattr(app.state, "detector_error", "Model weights not loaded."),
                 "models": {},
                 "classes": {str(k): v for k, v in CLASS_NAMES.items()},
+                "opencv_version": cv2.__version__,
                 "privacy_cascades_loaded": get_loaded_cascade_counts(),
             },
         )
@@ -292,6 +293,7 @@ async def health() -> JSONResponse:
                 "live_backend": detector.live_backend,
             },
             "classes": {str(k): v for k, v in detector.class_names.items()},
+            "opencv_version": cv2.__version__,
             "privacy_cascades_loaded": get_loaded_cascade_counts(),
         },
     )

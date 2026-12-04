@@ -194,6 +194,7 @@ def test_api_endpoints_and_websockets(tmp_path: Path, monkeypatch) -> None:
         health_data = health_resp.json()
         assert health_data["status"] == "ok"
         assert health_data["classes"] == {"0": "pothole", "1": "crack"}
+        assert health_data["opencv_version"] == cv2.__version__
         assert {"face", "plate"} <= set(health_data["privacy_cascades_loaded"])
         assert isinstance(health_data["privacy_cascades_loaded"]["face"], int)
         assert isinstance(health_data["privacy_cascades_loaded"]["plate"], int)
@@ -389,14 +390,22 @@ def test_privacy_blur_and_predict_save_report(tmp_path: Path, monkeypatch) -> No
     synthetic[70:100, 80:140] = 250  # high-contrast rectangle for plate ROI
 
     class _FakeCascade:
-        def __init__(self, boxes: list[tuple[int, int, int, int]]) -> None:
+        def __init__(self, boxes: list[tuple[int, int, int, int]], base_w: int = 160) -> None:
             self._boxes = boxes
+            self._base_w = base_w
 
         def empty(self) -> bool:
             return False
 
-        def detectMultiScale(self, *_args, **_kwargs):
-            return np.array(self._boxes, dtype=np.int32)
+        def detectMultiScale(self, gray, *_args, **_kwargs):
+            scale = gray.shape[1] / float(self._base_w)
+            return np.array(
+                [
+                    (round(x * scale), round(y * scale), round(w * scale), round(h * scale))
+                    for (x, y, w, h) in self._boxes
+                ],
+                dtype=np.int32,
+            )
 
     monkeypatch.setattr(privacy_module, "FACE_CASCADE", _FakeCascade([(20, 10, 60, 60)]))
     monkeypatch.setattr(privacy_module, "FACE_ALT2_CASCADE", None)
@@ -504,3 +513,54 @@ def test_privacy_blur_and_predict_save_report(tmp_path: Path, monkeypatch) -> No
         assert not snap_file.exists()
         assert client.get("/reports").json()["count"] == 1
         assert client.delete(f"/reports/{saved['id']}").status_code == 404
+
+
+def test_privacy_blur_highres_scaled_white_and_yellow_plates(monkeypatch) -> None:
+    """Verify resolution-independent detection blurs scaled white/yellow plates at 3000x2000."""
+    monkeypatch.setattr(privacy_module, "FACE_CASCADE", None)
+    monkeypatch.setattr(privacy_module, "FACE_ALT2_CASCADE", None)
+    monkeypatch.setattr(privacy_module, "FACE_PROFILE_CASCADE", None)
+    monkeypatch.setattr(privacy_module, "PLATE_CASCADE", None)
+
+    highres = np.full((2000, 3000, 3), 50, dtype=np.uint8)
+
+    # Shaded white plate (600x160 px -> larger than legacy 350px cap without scaling)
+    cv2.rectangle(highres, (350, 500), (950, 660), (200, 200, 200), thickness=-1)
+    cv2.putText(
+        highres,
+        "MH31CD9012",
+        (375, 605),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        2.1,
+        (20, 20, 20),
+        thickness=5,
+        lineType=cv2.LINE_AA,
+    )
+
+    # Shaded commercial yellow Indian plate (BGR: 20, 145, 190)
+    cv2.rectangle(highres, (1650, 1100), (2250, 1260), (20, 145, 190), thickness=-1)
+    cv2.putText(
+        highres,
+        "KA05MN4321",
+        (1675, 1205),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        2.1,
+        (15, 15, 15),
+        thickness=5,
+        lineType=cv2.LINE_AA,
+    )
+
+    blurred, counts = blur_sensitive_regions(highres)
+    assert counts["plates_blurred"] >= 2
+    assert blurred.shape == highres.shape
+    assert not np.array_equal(blurred[500:660, 350:950], highres[500:660, 350:950])
+    assert not np.array_equal(blurred[1100:1260, 1650:2250], highres[1100:1260, 1650:2250])
+
+    # Excluding the yellow plate region leaves it unblurred while still blurring the white plate
+    partial_out, partial_counts = blur_sensitive_regions(
+        highres,
+        exclude_boxes=[[1630.0, 1080.0, 2270.0, 1280.0]],
+    )
+    assert partial_counts["plates_blurred"] == 1
+    assert not np.array_equal(partial_out[500:660, 350:950], highres[500:660, 350:950])
+    assert np.array_equal(partial_out[1100:1260, 1650:2250], highres[1100:1260, 1650:2250])
