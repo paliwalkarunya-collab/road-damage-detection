@@ -31,6 +31,12 @@ def test_frontend_pages_and_static_assets(tmp_path: Path, monkeypatch) -> None:
             assert "autoplay playsinline muted" in cam_resp.text
             assert "/static/camera.js" in cam_resp.text
 
+        for reports_route in ("/reports-view", "/reports-view/"):
+            rep_resp = client.get(reports_route)
+            assert rep_resp.status_code == 200
+            assert "text/html" in rep_resp.headers["content-type"]
+            assert "/static/reports.js" in rep_resp.text
+
         css_resp = client.get("/static/style.css")
         assert css_resp.status_code == 200
         assert "100dvh" in css_resp.text
@@ -42,6 +48,10 @@ def test_frontend_pages_and_static_assets(tmp_path: Path, monkeypatch) -> None:
         cam_js_resp = client.get("/static/camera.js")
         assert cam_js_resp.status_code == 200
         assert "/ws/live" in cam_js_resp.text
+
+        rep_js_resp = client.get("/static/reports.js")
+        assert rep_js_resp.status_code == 200
+        assert "/reports" in rep_js_resp.text
 
         # Confirm API & Swagger docs routes are never shadowed
         assert client.get("/health").status_code == 200

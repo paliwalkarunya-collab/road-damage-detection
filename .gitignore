@@ -20,6 +20,7 @@ Thumbs.db
 # Raw datasets and temporary outputs
 data/
 runs/
+tmp_browser_verify/
 *.zip
 *.tar.gz
 

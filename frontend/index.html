@@ -3,11 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>RoadGuard CV — Live Road Damage Map &amp; Segmentation Dashboard</title>
+    <meta
+      name="description"
+      content="RoadGuard CV municipal GIS telemetry console for real-time road damage segmentation and GPS defect mapping."
+    />
+    <title>RoadGuard CV | Municipal Road Damage Telemetry &amp; Map</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23111315'/%3E%3Cpath d='M7 25L12 7M25 25L20 7M16 8v4M16 15v4M16 22v3' stroke='%23F4F3EE' stroke-width='2' stroke-linecap='square'/%3E%3Crect x='24' y='3' width='5' height='5' fill='%23D9381E'/%3E%3C/svg%3E"
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
       rel="stylesheet"
     />
     <link
@@ -19,21 +28,23 @@
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
+    <a href="#main-workspace" class="skip-link">Skip to workspace</a>
+
     <div class="app-shell">
       <header class="top-bar">
         <div class="brand-group">
           <div class="brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
-              <path d="M4 19L9 5M20 19L15 5M12 6v3M12 12v3M12 18v2" stroke-linecap="round" />
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M4 20L9 4M20 20L15 4M12 5v3M12 11v3M12 17v3" stroke-linecap="square" />
             </svg>
           </div>
-          <div>
-            <h1 class="brand-title">RoadGuard CV — Pothole &amp; Crack Telemetry</h1>
-            <p class="brand-sub">YOLOv8s-seg 2-Class Instance Segmentation + Deduplicated GPS Mapping</p>
+          <div class="brand-text-wrap">
+            <h1 class="brand-title">RoadGuard CV</h1>
+            <p class="brand-sub">YOLOv8s-seg 2-Class Segmentation / Deduplicated Municipal GPS Telemetry</p>
           </div>
         </div>
 
-        <div class="status-strip">
+        <nav class="status-strip" aria-label="System Telemetry and Navigation">
           <div class="status-pill" id="api-health-pill">
             <span class="status-dot warn" id="api-health-dot"></span>
             <span id="api-health-text">API: Checking</span>
@@ -42,15 +53,16 @@
             <span class="status-dot warn" id="ws-status-dot"></span>
             <span id="ws-status-text">Dashboard WS: Connecting</span>
           </div>
-          <a href="/camera" class="cta-camera">
+          <a href="/reports-view" class="btn nav-reports-btn">All Reports</a>
+          <a href="/camera" target="_blank" rel="noopener noreferrer" class="cta-camera">
             <span>Open Live Camera Scanner</span>
             <span class="cta-icon-circle" aria-hidden="true">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M7 17L17 7M9 7h8v8" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M7 17L17 7M9 7h8v8" stroke-linecap="square" stroke-linejoin="miter" />
               </svg>
             </span>
           </a>
-        </div>
+        </nav>
       </header>
 
       <section class="benchmark-bar" aria-label="Verified v1 Test Metrics">
@@ -75,8 +87,8 @@
         </div>
       </section>
 
-      <main class="workspace-grid">
-        <!-- Left Panel: Auto-Updating Leaflet Map -->
+      <main id="main-workspace" class="workspace-grid">
+        <!-- Left Hero Surface: Interactive GIS Defect Map -->
         <section class="bezel-outer" aria-label="Live Defect Map">
           <div class="bezel-core">
             <div class="panel-header">
@@ -102,7 +114,7 @@
               </div>
               <div class="kpi-cell">
                 <div class="kpi-label">Potholes</div>
-                <div class="kpi-value" id="kpi-potholes">0</div>
+                <div class="kpi-value severe" id="kpi-potholes">0</div>
               </div>
               <div class="kpi-cell">
                 <div class="kpi-label">Cracks</div>
@@ -115,27 +127,27 @@
             </div>
 
             <div class="map-stage">
-              <div id="map-pick-banner" class="map-hint-banner hidden">
+              <div id="map-pick-banner" class="map-hint-banner hidden" role="status">
                 Click anywhere on the map to set upload test coordinates
               </div>
-              <div id="damage-map"></div>
-              <div class="map-legend">
+              <div id="damage-map" aria-label="Interactive road defect map"></div>
+              <div class="map-legend" aria-label="Severity Legend">
                 <span class="legend-item">
-                  <span class="legend-swatch" style="background: #f59e0b"></span> Minor (&lt; 1.5%)
+                  <span class="legend-swatch minor" aria-hidden="true"></span> Minor (&lt; 1.5%)
                 </span>
                 <span class="legend-item">
-                  <span class="legend-swatch" style="background: #f97316"></span> Moderate (1.5–5%)
+                  <span class="legend-swatch moderate" aria-hidden="true"></span> Moderate (1.5-5%)
                 </span>
                 <span class="legend-item">
-                  <span class="legend-swatch" style="background: #ef4444"></span> Severe (&gt; 5% / 3+ potholes)
+                  <span class="legend-swatch severe" aria-hidden="true"></span> Severe (&gt; 5% / 3+ potholes)
                 </span>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- Right Panel: Live Feed & Image Upload Tester -->
-        <aside class="bezel-outer" aria-label="Telemetry Feed and Upload Tester">
+        <!-- Right Technical Side Rail: Live Feed & Image Upload Tester -->
+        <aside class="bezel-outer" aria-label="Telemetry Feed and Image Upload Tester">
           <div class="bezel-core">
             <div class="tab-bar" role="tablist">
               <button
@@ -143,6 +155,7 @@
                 class="tab-btn active"
                 role="tab"
                 aria-selected="true"
+                aria-controls="tab-feed"
                 data-tab="feed"
               >
                 Live Feed
@@ -152,6 +165,7 @@
                 class="tab-btn"
                 role="tab"
                 aria-selected="false"
+                aria-controls="tab-tester"
                 data-tab="tester"
               >
                 Image Upload Tester
@@ -161,10 +175,8 @@
             <!-- Tab 1: Live Feed -->
             <div id="tab-feed" class="tab-panel active">
               <div class="feed-toolbar">
-                <span class="mono" style="font-size: 11px; color: var(--text-muted)">
-                  Newest first (real-time WS)
-                </span>
-                <div class="filter-pills">
+                <span class="feed-stream-label mono">Newest first (WS stream)</span>
+                <div class="filter-pills" role="group" aria-label="Filter feed by defect class">
                   <button type="button" class="filter-pill active" data-filter="all">All</button>
                   <button type="button" class="filter-pill" data-filter="pothole">Pothole</button>
                   <button type="button" class="filter-pill" data-filter="crack">Crack</button>
@@ -172,12 +184,12 @@
               </div>
               <div id="feed-list" class="feed-list">
                 <div class="empty-state">
-                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                     <path d="M12 21s-6-5.686-6-10a6 6 0 1112 0c0 4.314-6 10-6 10z" />
-                    <circle cx="12" cy="11" r="2.5" />
+                    <circle cx="12" cy="11" r="2.2" />
                   </svg>
                   <h4>No defect reports logged yet</h4>
-                  <p>Open Live Camera Scanner on your phone to stream road detections in real time.</p>
+                  <p>Launch Live Camera Scanner or test a road image in Image Upload Tester to populate the survey ledger.</p>
                 </div>
               </div>
             </div>
@@ -185,9 +197,9 @@
             <!-- Tab 2: Image Upload Tester -->
             <div id="tab-tester" class="tab-panel">
               <div class="tester-wrap">
-                <div class="dropzone" id="upload-dropzone" tabindex="0" role="button">
-                  <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="color: var(--accent-cyan)">
-                    <path d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round" stroke-linejoin="round" />
+                <div class="dropzone" id="upload-dropzone" tabindex="0" role="button" aria-label="Select or drop a road photo for segmentation">
+                  <svg class="dropzone-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                    <path d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v3h16v-3" stroke-linecap="square" stroke-linejoin="miter" />
                   </svg>
                   <p id="dropzone-label">Drop road photo here or click to select</p>
                   <span>Runs 640px YOLOv8s-seg via POST /predict</span>
@@ -213,37 +225,58 @@
                 <div class="control-block">
                   <span class="control-label">Optional GPS Coordinates</span>
                   <div class="coord-grid">
-                    <input
-                      type="number"
-                      step="any"
-                      id="predict-lat"
-                      class="text-input"
-                      placeholder="Lat (e.g. 21.1458)"
-                    />
-                    <input
-                      type="number"
-                      step="any"
-                      id="predict-lng"
-                      class="text-input"
-                      placeholder="Lng (e.g. 79.0882)"
-                    />
+                    <div class="coord-field">
+                      <label class="coord-field-label" for="predict-lat">LATITUDE</label>
+                      <input
+                        type="number"
+                        step="any"
+                        id="predict-lat"
+                        class="text-input"
+                        placeholder="21.1458"
+                      />
+                    </div>
+                    <div class="coord-field">
+                      <label class="coord-field-label" for="predict-lng">LONGITUDE</label>
+                      <input
+                        type="number"
+                        step="any"
+                        id="predict-lng"
+                        class="text-input"
+                        placeholder="79.0882"
+                      />
+                    </div>
                   </div>
                   <div class="coord-helpers">
-                    <button type="button" class="btn" id="use-gps-btn">Use My Location</button>
+                    <button type="button" class="btn" id="use-gps-btn">Use My GPS</button>
                     <button type="button" class="btn" id="pick-map-btn">Pick on Map</button>
                   </div>
+                  <div id="picked-coords-hint" class="picked-coords-hint mono hidden"></div>
                 </div>
 
-                <button type="button" class="btn btn-accent active" id="run-predict-btn" disabled>
+                <label class="save-toggle-row" for="save-report-checkbox">
+                  <input type="checkbox" id="save-report-checkbox" />
+                  <span>Save to Map &amp; Reports</span>
+                </label>
+
+                <button type="button" class="btn btn-run" id="run-predict-btn" disabled>
                   Run Segmentation (/predict)
                 </button>
 
-                <div id="predict-error" class="error-banner hidden"></div>
-                <div id="predict-skeleton" class="skeleton-box hidden"></div>
+                <div id="predict-save-status" class="save-status-banner hidden" role="status"></div>
+                <div id="predict-error" class="error-banner hidden" role="alert"></div>
+                <div id="predict-skeleton" class="skeleton-box hidden" aria-label="Running inference">
+                  <div class="skeleton-frame"></div>
+                  <div class="skeleton-grid">
+                    <div class="skeleton-cell"></div>
+                    <div class="skeleton-cell"></div>
+                    <div class="skeleton-cell"></div>
+                    <div class="skeleton-cell"></div>
+                  </div>
+                </div>
 
                 <div id="predict-result" class="predict-result hidden">
                   <div class="preview-header">
-                    <span class="badge" id="predict-severity-badge">none</span>
+                    <span class="badge none" id="predict-severity-badge">none</span>
                     <div class="filter-pills">
                       <button type="button" class="filter-pill active" id="view-annotated-btn">
                         Annotated

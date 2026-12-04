@@ -303,7 +303,8 @@ class RoadDamageDetector:
         severity = compute_severity(len(detections), pothole_count, total_damage_pct)
 
         # Inference ran on untouched original frame; blur faces/plates before drawing preview
-        blurred_bgr, privacy_blur = blur_sensitive_regions(bgr_img)
+        exclude_boxes = [det["bbox"] for det in detections if "bbox" in det]
+        blurred_bgr, privacy_blur = blur_sensitive_regions(bgr_img, exclude_boxes=exclude_boxes)
         annotated_bgr = _draw_detections_on_image(blurred_bgr, detections)
         annotated_b64 = base64.b64encode(_encode_jpeg(annotated_bgr, quality=88)).decode("ascii")
 
@@ -418,6 +419,16 @@ class RoadDamageDetector:
     ) -> bytes:
         """Apply privacy blur to faces/plates, draw masks/labels, and encode JPEG for saved reports."""
         bgr_img = _decode_image_bytes(frame_bytes, apply_exif=False)
-        blurred_bgr, _ = blur_sensitive_regions(bgr_img)
+        img_h, img_w = bgr_img.shape[:2]
+        exclude_boxes: list[list[float]] = []
+        for det in detections:
+            if "bbox" in det and len(det["bbox"]) >= 4:
+                exclude_boxes.append([float(v) for v in det["bbox"][:4]])
+            elif "bbox_norm" in det and len(det["bbox_norm"]) >= 4:
+                x1n, y1n, x2n, y2n = det["bbox_norm"][:4]
+                exclude_boxes.append(
+                    [float(x1n) * img_w, float(y1n) * img_h, float(x2n) * img_w, float(y2n) * img_h]
+                )
+        blurred_bgr, _ = blur_sensitive_regions(bgr_img, exclude_boxes=exclude_boxes)
         annotated_bgr = _draw_detections_on_image(blurred_bgr, detections)
         return _encode_jpeg(annotated_bgr, quality=88)

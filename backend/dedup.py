@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import threading
@@ -103,14 +104,56 @@ class DeduplicationGuard:
                     timestamp TEXT NOT NULL,
                     image_url TEXT NOT NULL,
                     pothole_count INTEGER NOT NULL,
-                    crack_count INTEGER NOT NULL
+                    crack_count INTEGER NOT NULL,
+                    detection_count INTEGER NOT NULL DEFAULT 0,
+                    detections_json TEXT,
+                    source TEXT NOT NULL DEFAULT 'live',
+                    privacy_blur_json TEXT
                 )
                 """
             )
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(reports)").fetchall()
+            }
+            migrations = {
+                "detection_count": "INTEGER NOT NULL DEFAULT 0",
+                "detections_json": "TEXT",
+                "source": "TEXT NOT NULL DEFAULT 'live'",
+                "privacy_blur_json": "TEXT",
+            }
+            for col_name, col_def in migrations.items():
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE reports ADD COLUMN {col_name} {col_def}")
             conn.commit()
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    def _parse_json_field(raw: Any, default: Any) -> Any:
+        if not raw:
+            return default
+        try:
+            return json.loads(str(raw))
+        except (ValueError, TypeError):
+            return default
+
+    @classmethod
+    def _row_to_dict(cls, row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
+        pothole_count = int(row["pothole_count"])
+        crack_count = int(row["crack_count"])
+        raw_det_count = int(row["detection_count"]) if "detection_count" in keys and row["detection_count"] is not None else 0
+        detections = cls._parse_json_field(row["detections_json"] if "detections_json" in keys else None, [])
+        if not isinstance(detections, list):
+            detections = []
+        detection_count = raw_det_count or len(detections) or (pothole_count + crack_count)
+        privacy_blur = cls._parse_json_field(
+            row["privacy_blur_json"] if "privacy_blur_json" in keys else None,
+            {"faces_blurred": 0, "plates_blurred": 0},
+        )
+        if not isinstance(privacy_blur, dict):
+            privacy_blur = {"faces_blurred": 0, "plates_blurred": 0}
+        source = str(row["source"]) if "source" in keys and row["source"] else "live"
+
         return {
             "id": int(row["id"]),
             "damage_type": str(row["damage_type"]),
@@ -121,8 +164,12 @@ class DeduplicationGuard:
             "lng": float(row["lng"]) if row["lng"] is not None else None,
             "timestamp": str(row["timestamp"]),
             "image_url": str(row["image_url"]),
-            "pothole_count": int(row["pothole_count"]),
-            "crack_count": int(row["crack_count"]),
+            "pothole_count": pothole_count,
+            "crack_count": crack_count,
+            "detection_count": detection_count,
+            "detections": detections,
+            "source": source,
+            "privacy_blur": privacy_blur,
         }
 
     def _is_duplicate_locked(
@@ -179,9 +226,14 @@ class DeduplicationGuard:
         lng: float | None,
         snapshot_builder: Any,
         timestamp: str | None = None,
+        *,
+        bypass_dedup: bool = False,
+        detections_meta: list[dict[str, Any]] | None = None,
+        source: str = "live",
+        privacy_blur: dict[str, int] | None = None,
     ) -> dict[str, Any] | None:
         """
-        Atomically verify uniqueness, render & save masked snapshot, and insert report row.
+        Atomically verify uniqueness (unless ``bypass_dedup=True``), save snapshot, and insert report row.
 
         ``snapshot_builder`` is a zero-arg callable returning JPEG bytes so masked snapshots are
         only rendered when the report is actually accepted.
@@ -189,8 +241,19 @@ class DeduplicationGuard:
         event_dt = _parse_utc_timestamp(timestamp)
         iso_ts = event_dt.isoformat()
 
+        compact_detections = [
+            {
+                "class_name": str(d.get("class_name", "")),
+                "confidence": round(float(d.get("confidence", 0.0)), 4),
+                "area_pct": round(float(d.get("area_pct", 0.0)), 4),
+            }
+            for d in (detections_meta or [])
+        ]
+        det_count = len(compact_detections) if compact_detections else (int(pothole_count) + int(crack_count))
+        blur_payload = privacy_blur or {"faces_blurred": 0, "plates_blurred": 0}
+
         with self._lock, self._connect() as conn:
-            if self._is_duplicate_locked(conn, damage_type, lat, lng, event_dt):
+            if not bypass_dedup and self._is_duplicate_locked(conn, damage_type, lat, lng, event_dt):
                 return None
 
             snapshot_bytes: bytes = snapshot_builder()
@@ -203,9 +266,10 @@ class DeduplicationGuard:
                 """
                 INSERT INTO reports (
                     damage_type, severity, confidence, area_pct,
-                    lat, lng, timestamp, image_url, pothole_count, crack_count
+                    lat, lng, timestamp, image_url, pothole_count, crack_count,
+                    detection_count, detections_json, source, privacy_blur_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     damage_type,
@@ -218,6 +282,10 @@ class DeduplicationGuard:
                     image_url,
                     int(pothole_count),
                     int(crack_count),
+                    det_count,
+                    json.dumps(compact_detections),
+                    source,
+                    json.dumps(blur_payload),
                 ),
             )
             conn.commit()
@@ -234,6 +302,27 @@ class DeduplicationGuard:
                 "SELECT * FROM reports ORDER BY timestamp DESC, id DESC"
             ).fetchall()
             return [self._row_to_dict(row) for row in rows]
+
+    def delete_report(self, report_id: int) -> dict[str, Any] | None:
+        """Delete a single report by ID and remove its snapshot file if inside snapshots_dir."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reports WHERE id = ?",
+                (int(report_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            deleted = self._row_to_dict(row)
+            conn.execute("DELETE FROM reports WHERE id = ?", (int(report_id),))
+            conn.commit()
+
+        image_url = deleted.get("image_url", "")
+        if image_url:
+            snap_name = Path(image_url).name
+            snap_path = (self.snapshots_dir / snap_name).resolve()
+            if snap_path.parent == self.snapshots_dir.resolve() and snap_path.is_file():
+                snap_path.unlink(missing_ok=True)
+        return deleted
 
     def clear_reports(self) -> int:
         """Delete all saved reports and snapshot files; return count of deleted rows."""

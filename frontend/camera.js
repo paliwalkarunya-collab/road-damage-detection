@@ -28,7 +28,9 @@
     inFlight: false,
     inFlightTimer: null,
     ws: null,
+    wsFailed: false,
     wsReconnectAttempt: 0,
+    wasOfflineScanNotified: false,
     wakeLock: null,
     stream: null,
     gpsWatchId: null,
@@ -47,6 +49,9 @@
   const el = {
     video: document.getElementById("camera-video"),
     canvas: document.getElementById("mask-canvas"),
+    iframeBanner: document.getElementById("iframe-banner"),
+    openNewTabLink: document.getElementById("open-new-tab-link"),
+    errorNewTabLink: document.getElementById("error-new-tab-link"),
     safetyBanner: document.getElementById("safety-banner"),
     dismissSafetyBtn: document.getElementById("dismiss-safety-btn"),
     wsLiveDot: document.getElementById("ws-live-dot"),
@@ -100,8 +105,48 @@
     return EARTH_RADIUS_M * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
   }
 
+  function isEmbeddedInIframe() {
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  }
+
+  function initIframeBanner() {
+    if (!isEmbeddedInIframe()) return;
+    const currentUrl = window.location.href;
+    if (el.openNewTabLink) el.openNewTabLink.href = currentUrl;
+    if (el.iframeBanner) el.iframeBanner.classList.remove("hidden");
+    if (el.errorNewTabLink) {
+      el.errorNewTabLink.href = currentUrl;
+      el.errorNewTabLink.classList.remove("hidden");
+    }
+  }
+
+  function hasLiveCameraStream() {
+    return Boolean(
+      state.stream &&
+        state.stream.getVideoTracks().some((track) => track.readyState === "live")
+    );
+  }
+
+  function isConnectingWs() {
+    return (
+      navigator.onLine &&
+      !state.wsFailed &&
+      state.ws !== null &&
+      state.ws.readyState === WebSocket.CONNECTING
+    );
+  }
+
   function isOfflineMode() {
-    return !navigator.onLine || !state.ws || state.ws.readyState !== WebSocket.OPEN;
+    if (!navigator.onLine) return true;
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) return false;
+    if (state.ws && state.ws.readyState === WebSocket.CONNECTING && !state.wsFailed) {
+      return false;
+    }
+    return state.wsFailed || !state.ws;
   }
 
   // Wake Lock Safeguard
@@ -389,19 +434,30 @@
   }
 
   function updateOfflineCaptureLoop() {
-    const offlineNow = isOfflineMode();
+    const connectingNow = isConnectingWs();
+    const offlineNow = !connectingNow && isOfflineMode();
     el.offlineSnapBtn.classList.toggle("offline-ready", offlineNow);
 
-    if (offlineNow) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.wasOfflineScanNotified = false;
+      setWsChip("ok pulse", "WS: Connected");
+    } else if (connectingNow) {
+      setWsChip(
+        "warn",
+        state.isScanning ? "Connecting to live scanner..." : "WS: Connecting"
+      );
+    } else if (offlineNow) {
       setWsChip(
         "warn",
         state.isScanning ? "Offline Capture Mode (5s)" : "Offline: Ready to Queue"
       );
-    } else if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      setWsChip("ok pulse", "WS: Connected");
     }
 
     if (state.isScanning && offlineNow) {
+      if (!state.wasOfflineScanNotified) {
+        state.wasOfflineScanNotified = true;
+        showToast("Offline Capture Mode active (saving every 5s)", "dedup");
+      }
       if (!state.offlineTimer) {
         clearMaskOverlay();
         el.hudFps.textContent = "OFF";
@@ -484,10 +540,14 @@
   async function startCamera() {
     el.cameraErrorOverlay.classList.add("hidden");
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const iframeHint = isEmbeddedInIframe()
+        ? " Open Camera in New Tab because embedded frames block camera access."
+        : "";
       el.cameraErrorMsg.textContent =
-        "Camera API unavailable. Open this URL over HTTPS (or localhost) on a modern mobile browser.";
+        "Camera API unavailable (getUserMedia missing). Open over HTTPS/localhost in a mobile browser." +
+        iframeHint;
       el.cameraErrorOverlay.classList.remove("hidden");
-      return;
+      return false;
     }
 
     try {
@@ -506,10 +566,16 @@
       el.video.srcObject = stream;
       await el.video.play();
       syncCanvasResolution();
+      return true;
     } catch (err) {
+      const errDetail = [err?.name, err?.message].filter(Boolean).join(": ");
+      const iframeHint = isEmbeddedInIframe()
+        ? " — Embedded iframe detected; tap Open Camera in New Tab."
+        : "";
       el.cameraErrorMsg.textContent =
-        err?.message || "Camera permission denied or rear camera unavailable.";
+        (errDetail || "Camera permission denied or rear camera unavailable.") + iframeHint;
       el.cameraErrorOverlay.classList.remove("hidden");
+      return false;
     }
   }
 
@@ -568,7 +634,7 @@
 
   function sendNextFrameIfReady() {
     if (!state.isScanning || state.inFlight) return;
-    if (isOfflineMode()) return;
+    if (!navigator.onLine || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
 
     const frameDataUrl = captureFrameDataUrl();
     if (!frameDataUrl) {
@@ -595,17 +661,30 @@
 
   function connectLiveWs() {
     if (state.ws) {
+      state.ws.onopen = null;
+      state.ws.onmessage = null;
       state.ws.onclose = null;
+      state.ws.onerror = null;
       state.ws.close();
       state.ws = null;
     }
 
+    if (!navigator.onLine) {
+      state.wsFailed = true;
+      updateOfflineCaptureLoop();
+      return;
+    }
+
+    state.wsFailed = false;
     const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${wsProto}//${window.location.host}/ws/live`);
     state.ws = ws;
+    updateOfflineCaptureLoop();
 
     ws.onopen = () => {
+      state.wsFailed = false;
       state.wsReconnectAttempt = 0;
+      state.wasOfflineScanNotified = false;
       updateOfflineCaptureLoop();
       flushOfflineQueue();
       if (state.isScanning) {
@@ -648,15 +727,21 @@
     };
 
     ws.onclose = () => {
+      state.wsFailed = true;
       clearTimeout(state.inFlightTimer);
       state.inFlight = false;
       updateOfflineCaptureLoop();
       const delayMs = Math.min(12000, 1000 * 2 ** state.wsReconnectAttempt);
       state.wsReconnectAttempt += 1;
-      setTimeout(connectLiveWs, delayMs);
+      setTimeout(() => {
+        if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
+          connectLiveWs();
+        }
+      }, delayMs);
     };
 
     ws.onerror = () => {
+      state.wsFailed = true;
       ws.close();
     };
   }
@@ -668,20 +753,44 @@
 
   el.retryCameraBtn.addEventListener("click", startCamera);
 
-  el.scanToggleBtn.addEventListener("click", () => {
-    state.isScanning = !state.isScanning;
-    if (state.isScanning) {
+  el.scanToggleBtn.addEventListener("click", async () => {
+    const nextScanning = !state.isScanning;
+    if (nextScanning) {
+      if (!hasLiveCameraStream()) {
+        const cameraReady = await startCamera();
+        if (!cameraReady) {
+          return;
+        }
+      }
+
+      state.isScanning = true;
+      state.wasOfflineScanNotified = false;
       el.scanToggleBtn.textContent = "Pause Scan";
       el.scanToggleBtn.classList.remove("paused");
       requestWakeLock();
-      updateOfflineCaptureLoop();
-      if (isOfflineMode()) {
-        showToast("Offline Capture Mode active (saving every 5s)", "dedup");
+
+      if (!navigator.onLine) {
+        state.wsFailed = true;
+        updateOfflineCaptureLoop();
         queueOfflineCapture(true);
-      } else {
+      } else if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        updateOfflineCaptureLoop();
         sendNextFrameIfReady();
+      } else {
+        if (
+          !state.ws ||
+          state.ws.readyState === WebSocket.CLOSED ||
+          state.ws.readyState === WebSocket.CLOSING ||
+          state.wsFailed
+        ) {
+          connectLiveWs();
+        }
+        updateOfflineCaptureLoop();
+        showToast("Connecting to live scanner...", "info");
       }
     } else {
+      state.isScanning = false;
+      state.wasOfflineScanNotified = false;
       el.scanToggleBtn.textContent = "Start Scan";
       el.scanToggleBtn.classList.add("paused");
       clearTimeout(state.inFlightTimer);
@@ -712,15 +821,20 @@
   window.addEventListener("resize", syncCanvasResolution);
   window.addEventListener("orientationchange", () => setTimeout(syncCanvasResolution, 180));
   window.addEventListener("online", () => {
-    updateOfflineCaptureLoop();
-    flushOfflineQueue();
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      connectLiveWs();
+    } else {
+      updateOfflineCaptureLoop();
+      flushOfflineQueue();
+    }
   });
   window.addEventListener("offline", updateOfflineCaptureLoop);
 
   // Startup
+  initIframeBanner();
   refreshOfflineBadge();
+  connectLiveWs();
   updateOfflineCaptureLoop();
   startCamera();
   startGpsWatch();
-  connectLiveWs();
 })();

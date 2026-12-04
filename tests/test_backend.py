@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 from unittest.mock import patch
 
+import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -193,6 +194,9 @@ def test_api_endpoints_and_websockets(tmp_path: Path, monkeypatch) -> None:
         health_data = health_resp.json()
         assert health_data["status"] == "ok"
         assert health_data["classes"] == {"0": "pothole", "1": "crack"}
+        assert {"face", "plate"} <= set(health_data["privacy_cascades_loaded"])
+        assert isinstance(health_data["privacy_cascades_loaded"]["face"], int)
+        assert isinstance(health_data["privacy_cascades_loaded"]["plate"], int)
 
         metrics_resp = client.get("/metrics")
         assert metrics_resp.status_code == 200
@@ -395,12 +399,41 @@ def test_privacy_blur_and_predict_save_report(tmp_path: Path, monkeypatch) -> No
             return np.array(self._boxes, dtype=np.int32)
 
     monkeypatch.setattr(privacy_module, "FACE_CASCADE", _FakeCascade([(20, 10, 60, 60)]))
+    monkeypatch.setattr(privacy_module, "FACE_ALT2_CASCADE", None)
+    monkeypatch.setattr(privacy_module, "FACE_PROFILE_CASCADE", None)
     monkeypatch.setattr(privacy_module, "PLATE_CASCADE", _FakeCascade([(70, 65, 80, 45)]))
 
     blurred, counts = blur_sensitive_regions(synthetic)
     assert counts == {"faces_blurred": 1, "plates_blurred": 1}
     assert blurred.shape == synthetic.shape
     assert not np.array_equal(blurred, synthetic)
+
+    # Verify OpenCV fallback catches bright rectangular plates with dark text and respects exclude_boxes
+    monkeypatch.setattr(privacy_module, "FACE_CASCADE", None)
+    monkeypatch.setattr(privacy_module, "PLATE_CASCADE", None)
+    plate_scene = np.full((240, 360, 3), 55, dtype=np.uint8)
+    cv2.rectangle(plate_scene, (100, 90), (250, 130), (242, 242, 242), thickness=-1)
+    cv2.putText(
+        plate_scene,
+        "MH31AB",
+        (108, 120),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.85,
+        (20, 20, 20),
+        thickness=2,
+        lineType=cv2.LINE_AA,
+    )
+
+    blurred_plate, plate_counts = blur_sensitive_regions(plate_scene)
+    assert plate_counts["plates_blurred"] >= 1
+    assert not np.array_equal(blurred_plate[90:130, 100:250], plate_scene[90:130, 100:250])
+
+    excluded_out, excluded_counts = blur_sensitive_regions(
+        plate_scene,
+        exclude_boxes=[[95.0, 85.0, 255.0, 135.0]],
+    )
+    assert excluded_counts["plates_blurred"] == 0
+    assert np.array_equal(excluded_out, plate_scene)
 
     # Verify POST /predict supports privacy_blur + save_report=true + lon alias
     monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "save_predict.db")
@@ -445,4 +478,29 @@ def test_privacy_blur_and_predict_save_report(tmp_path: Path, monkeypatch) -> No
         assert data["report_created"] is True
         assert data["report"]["lat"] == 21.1458
         assert data["report"]["lng"] == 79.0882
+        assert data["saved_report"]["id"] == data["report"]["id"]
         assert client.get("/reports").json()["count"] == 1
+
+        # Second upload at identical coords succeeds when bypass_dedup=true
+        second_resp = client.post(
+            "/predict?save_report=true&lat=21.1458&lon=79.0882&bypass_dedup=true",
+            files={"file": ("manual_upload.jpg", jpeg_bytes, "image/jpeg")},
+        )
+        assert second_resp.status_code == 200
+        second_data = second_resp.json()
+        assert second_data["report_created"] is True
+        saved = second_data["saved_report"]
+        assert saved is not None
+        assert saved["source"] == "upload"
+        assert saved["detection_count"] == 1
+        snap_file = (tmp_path / "snapshots") / Path(saved["image_url"]).name
+        assert snap_file.is_file()
+        assert client.get("/reports").json()["count"] == 2
+
+        # Delete individual report cleanly removes row and snapshot without clearing others
+        del_resp = client.delete(f"/reports/{saved['id']}")
+        assert del_resp.status_code == 200
+        assert del_resp.json() == {"status": "deleted", "deleted_id": saved["id"]}
+        assert not snap_file.exists()
+        assert client.get("/reports").json()["count"] == 1
+        assert client.delete(f"/reports/{saved['id']}").status_code == 404

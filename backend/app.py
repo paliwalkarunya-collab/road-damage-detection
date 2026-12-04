@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import inspect
+import io
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ from backend.inference import (
     DEFAULT_PT_WEIGHTS,
     RoadDamageDetector,
 )
+from backend.privacy import get_loaded_cascade_counts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "data"
@@ -100,6 +102,46 @@ def _decode_base64_image(raw_b64: str) -> bytes:
     if not decoded:
         raise ValueError("Empty base64 image payload.")
     return decoded
+
+
+def _extract_exif_gps(image_bytes: bytes) -> tuple[float | None, float | None]:
+    """Extract decimal (lat, lng) GPS coordinates from EXIF metadata when present."""
+    try:
+        from PIL import ExifTags, Image
+
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            exif = img.getexif()
+            if not exif:
+                return (None, None)
+            gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+            if not gps_ifd:
+                return (None, None)
+            gps = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_ifd.items()}
+            lat_vals = gps.get("GPSLatitude")
+            lat_ref = gps.get("GPSLatitudeRef")
+            lng_vals = gps.get("GPSLongitude")
+            lng_ref = gps.get("GPSLongitudeRef")
+            if not lat_vals or not lng_vals or len(lat_vals) < 3 or len(lng_vals) < 3:
+                return (None, None)
+
+            def _dms_to_deg(dms: Any, ref: Any) -> float:
+                val = float(dms[0]) + (float(dms[1]) / 60.0) + (float(dms[2]) / 3600.0)
+                ref_str = (
+                    ref.decode("ascii", errors="ignore")
+                    if isinstance(ref, bytes)
+                    else str(ref or "")
+                )
+                if ref_str.upper().startswith(("S", "W")):
+                    val = -abs(val)
+                return val
+
+            parsed_lat = _dms_to_deg(lat_vals, lat_ref)
+            parsed_lng = _dms_to_deg(lng_vals, lng_ref)
+            if -90.0 <= parsed_lat <= 90.0 and -180.0 <= parsed_lng <= 180.0:
+                return (round(parsed_lat, 6), round(parsed_lng, 6))
+    except (OSError, ValueError, TypeError, ZeroDivisionError, KeyError, AttributeError, IndexError):
+        return (None, None)
+    return (None, None)
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -210,6 +252,16 @@ async def serve_camera() -> FileResponse:
     return FileResponse(camera_path)
 
 
+@app.get("/reports-view", include_in_schema=False)
+@app.get("/reports-view/", include_in_schema=False)
+async def serve_reports_view() -> FileResponse:
+    """Serve the dedicated full-screen reports browser and inspection UI."""
+    reports_path = FRONTEND_DIR / "reports.html"
+    if not reports_path.exists():
+        raise HTTPException(status_code=404, detail="Frontend reports view not found.")
+    return FileResponse(reports_path)
+
+
 @app.get("/health")
 async def health() -> JSONResponse:
     """Report service health, loaded model paths, and active class mapping."""
@@ -222,6 +274,7 @@ async def health() -> JSONResponse:
                 "detail": getattr(app.state, "detector_error", "Model weights not loaded."),
                 "models": {},
                 "classes": {str(k): v for k, v in CLASS_NAMES.items()},
+                "privacy_cascades_loaded": get_loaded_cascade_counts(),
             },
         )
 
@@ -239,6 +292,7 @@ async def health() -> JSONResponse:
                 "live_backend": detector.live_backend,
             },
             "classes": {str(k): v for k, v in detector.class_names.items()},
+            "privacy_cascades_loaded": get_loaded_cascade_counts(),
         },
     )
 
@@ -272,6 +326,7 @@ async def predict(
     lng: Annotated[float | None, Query(ge=-180.0, le=180.0)] = None,
     lon: Annotated[float | None, Query(ge=-180.0, le=180.0)] = None,
     save_report: Annotated[bool, Query()] = False,
+    bypass_dedup: Annotated[bool, Query()] = False,
     timestamp: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
     """Run high-resolution 640px segmentation on an uploaded image (optionally logging report)."""
@@ -296,6 +351,11 @@ async def predict(
         logger.exception("Image prediction failed")
         raise HTTPException(status_code=500, detail=f"Inference failed: {exc}") from exc
 
+    if save_report and lat is None and effective_lng is None:
+        exif_lat, exif_lng = await asyncio.to_thread(_extract_exif_gps, image_bytes)
+        if exif_lat is not None and exif_lng is not None:
+            lat, effective_lng = exif_lat, exif_lng
+
     response_payload: dict[str, Any] = {
         "detections": result["detections"],
         "severity": result["severity"],
@@ -303,6 +363,7 @@ async def predict(
         "coordinates": {"lat": lat, "lng": effective_lng},
         "privacy_blur": result.get("privacy_blur", {"faces_blurred": 0, "plates_blurred": 0}),
         "annotated_image_base64": result["annotated_image_base64"],
+        "saved_report": None,
     }
 
     if save_report:
@@ -315,6 +376,7 @@ async def predict(
                     "report_created": False,
                     "dedup_skipped": False,
                     "report": None,
+                    "saved_report": None,
                 }
             )
         else:
@@ -336,6 +398,10 @@ async def predict(
                 effective_lng,
                 _build_snapshot,
                 timestamp,
+                bypass_dedup=bypass_dedup,
+                detections_meta=detections,
+                source="upload",
+                privacy_blur=response_payload["privacy_blur"],
             )
             if created_report is not None:
                 await dashboard_manager.broadcast(
@@ -346,6 +412,7 @@ async def predict(
                         "report_created": True,
                         "dedup_skipped": False,
                         "report": created_report,
+                        "saved_report": created_report,
                     }
                 )
             else:
@@ -354,6 +421,7 @@ async def predict(
                         "report_created": False,
                         "dedup_skipped": True,
                         "report": None,
+                        "saved_report": None,
                     }
                 )
 
@@ -451,6 +519,8 @@ async def ws_live(websocket: WebSocket) -> None:
                     lng,
                     snapshot_fn,
                     None,
+                    detections_meta=polygons,
+                    source="live",
                 )
                 if created_report is not None:
                     report_created = True
@@ -516,6 +586,9 @@ async def sync_offline_report(payload: SyncReportRequest) -> dict[str, Any]:
         payload.lng,
         _build_snapshot,
         payload.timestamp,
+        detections_meta=detections,
+        source="offline_sync",
+        privacy_blur=pred.get("privacy_blur"),
     )
 
     if created_report is None:
@@ -540,6 +613,18 @@ async def list_reports() -> dict[str, Any]:
     guard = _get_guard(app)
     reports = await asyncio.to_thread(guard.list_reports)
     return {"reports": reports, "count": len(reports)}
+
+
+@app.delete("/reports/{report_id}")
+async def delete_single_report(report_id: int) -> dict[str, Any]:
+    """Delete an individual saved report and broadcast the removal to dashboards."""
+    guard = _get_guard(app)
+    dashboard_manager: ConnectionManager = app.state.dashboard_manager
+    deleted = await asyncio.to_thread(guard.delete_report, report_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"Report #{report_id} not found.")
+    await dashboard_manager.broadcast({"event": "report_deleted", "report_id": report_id})
+    return {"status": "deleted", "deleted_id": report_id}
 
 
 @app.delete("/reports")

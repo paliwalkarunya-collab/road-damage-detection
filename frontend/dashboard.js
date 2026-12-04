@@ -9,10 +9,10 @@
   const MAX_SEGMENT_METERS = 150;
 
   const SEVERITY_COLORS = {
-    minor: "#f59e0b",
-    moderate: "#f97316",
-    severe: "#ef4444",
-    none: "#94a3b8",
+    minor: "#EAB308",
+    moderate: "#D97706",
+    severe: "#D9381E",
+    none: "#6B6860",
   };
 
   const SEVERITY_RANK = {
@@ -27,6 +27,7 @@
     activeFilter: "all",
     roadHealthEnabled: true,
     pickingMapCoords: false,
+    pickerMarker: null,
     selectedFile: null,
     originalObjectUrl: null,
     annotatedDataUrl: null,
@@ -68,7 +69,10 @@
     predictLng: document.getElementById("predict-lng"),
     useGpsBtn: document.getElementById("use-gps-btn"),
     pickMapBtn: document.getElementById("pick-map-btn"),
+    pickedCoordsHint: document.getElementById("picked-coords-hint"),
+    saveReportCheckbox: document.getElementById("save-report-checkbox"),
     runPredictBtn: document.getElementById("run-predict-btn"),
+    predictSaveStatus: document.getElementById("predict-save-status"),
     predictError: document.getElementById("predict-error"),
     predictSkeleton: document.getElementById("predict-skeleton"),
     predictResult: document.getElementById("predict-result"),
@@ -133,7 +137,7 @@
     zoomControl: true,
   });
 
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,
     attribution: "&copy; OpenStreetMap contributors",
   }).addTo(map);
@@ -141,10 +145,47 @@
   const markersLayer = L.layerGroup().addTo(map);
   const roadHealthLayer = L.layerGroup().addTo(map);
 
+  function setPickerMarker(lat, lng) {
+    if (state.pickerMarker) {
+      map.removeLayer(state.pickerMarker);
+      state.pickerMarker = null;
+    }
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      state.pickerMarker = L.circleMarker([lat, lng], {
+        radius: 9,
+        color: "#D9381E",
+        weight: 2.5,
+        dashArray: "4 3",
+        fillColor: "#111315",
+        fillOpacity: 0.22,
+      })
+        .bindTooltip(`Selected Pin: ${lat.toFixed(5)}, ${lng.toFixed(5)}`)
+        .addTo(map);
+      el.pickedCoordsHint.textContent = `Selected: ${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+      el.pickedCoordsHint.classList.remove("hidden");
+    } else {
+      el.pickedCoordsHint.classList.add("hidden");
+      el.pickedCoordsHint.textContent = "";
+    }
+  }
+
+  function focusReportOnMap(reportId) {
+    if (!Number.isFinite(reportId)) return;
+    const report = state.reports.find((r) => r.id === reportId);
+    const marker = state.markersById.get(reportId);
+    if (report && marker && report.lat != null && report.lng != null) {
+      map.setView([report.lat, report.lng], Math.max(map.getZoom(), 17), { animate: true });
+      marker.openPopup();
+    }
+  }
+
   map.on("click", (evt) => {
     if (!state.pickingMapCoords) return;
-    el.predictLat.value = evt.latlng.lat.toFixed(6);
-    el.predictLng.value = evt.latlng.lng.toFixed(6);
+    const lat = Number(evt.latlng.lat.toFixed(6));
+    const lng = Number(evt.latlng.lng.toFixed(6));
+    el.predictLat.value = lat.toFixed(6);
+    el.predictLng.value = lng.toFixed(6);
+    setPickerMarker(lat, lng);
     setPickMapMode(false);
   });
 
@@ -193,7 +234,7 @@
     for (const report of geoReports) {
       const marker = L.circleMarker([report.lat, report.lng], {
         radius: 8,
-        color: "#0b0f17",
+        color: "#111315",
         weight: 2,
         fillColor: severityColor(report.severity),
         fillOpacity: 0.92,
@@ -359,7 +400,10 @@
       const data = await resp.json();
       state.reports = Array.isArray(data.reports) ? data.reports : [];
       renderAll();
-      if (autoFit && state.reports.some((r) => r.lat != null && r.lng != null)) {
+      const requestedId = Number(new URLSearchParams(window.location.search).get("report_id"));
+      if (requestedId) {
+        focusReportOnMap(requestedId);
+      } else if (autoFit && state.reports.some((r) => r.lat != null && r.lng != null)) {
         fitMapToPins();
       }
     } catch {
@@ -411,6 +455,10 @@
               map.panTo([incoming.lat, incoming.lng], { animate: true });
             }
           }
+        } else if (msg.event === "report_deleted" && msg.report_id != null) {
+          const deletedId = Number(msg.report_id);
+          state.reports = state.reports.filter((r) => r.id !== deletedId);
+          renderAll();
         } else if (msg.event === "reports_cleared") {
           state.reports = [];
           renderAll();
@@ -522,14 +570,24 @@
   async function runImagePrediction() {
     if (!state.selectedFile) return;
     el.predictError.classList.add("hidden");
+    el.predictSaveStatus.classList.add("hidden");
+    el.predictSaveStatus.classList.remove("warn");
+    el.predictSaveStatus.innerHTML = "";
     el.predictResult.classList.add("hidden");
     el.predictSkeleton.classList.remove("hidden");
     el.runPredictBtn.disabled = true;
 
     try {
+      const wantSave = Boolean(el.saveReportCheckbox?.checked);
+      const latRaw = el.predictLat.value.trim();
+      const lngRaw = el.predictLng.value.trim();
       const params = new URLSearchParams({ conf: el.confSlider.value });
-      if (el.predictLat.value.trim() !== "") params.set("lat", el.predictLat.value.trim());
-      if (el.predictLng.value.trim() !== "") params.set("lng", el.predictLng.value.trim());
+      if (latRaw !== "") params.set("lat", latRaw);
+      if (lngRaw !== "") params.set("lon", lngRaw);
+      if (wantSave) {
+        params.set("save_report", "true");
+        params.set("bypass_dedup", "true");
+      }
 
       const formData = new FormData();
       formData.append("file", state.selectedFile);
@@ -586,6 +644,25 @@
           .join("");
       }
 
+      const saved = data.saved_report || data.report;
+      if (wantSave && saved) {
+        if (!state.reports.some((r) => r.id === saved.id)) {
+          state.reports.unshift(saved);
+        }
+        renderAll(saved.id);
+        setPickerMarker(NaN, NaN);
+        focusReportOnMap(saved.id);
+        el.predictSaveStatus.innerHTML = `
+          <span>Saved as <strong>Report #${escapeHtml(saved.id)}</strong></span>
+          <a href="/reports-view" class="save-status-link">View All Reports &rarr;</a>
+        `;
+        el.predictSaveStatus.classList.remove("hidden");
+      } else if (wantSave && dets.length === 0) {
+        el.predictSaveStatus.classList.add("warn");
+        el.predictSaveStatus.textContent = "No damage detected — report was not saved.";
+        el.predictSaveStatus.classList.remove("hidden");
+      }
+
       el.predictResult.classList.remove("hidden");
     } catch (err) {
       el.predictError.textContent = err.message || "Prediction request failed.";
@@ -623,13 +700,7 @@
   el.feedList.addEventListener("click", (evt) => {
     const item = evt.target.closest(".feed-item[data-report-id]");
     if (!item) return;
-    const reportId = Number(item.dataset.reportId);
-    const report = state.reports.find((r) => r.id === reportId);
-    const marker = state.markersById.get(reportId);
-    if (report && marker && report.lat != null && report.lng != null) {
-      map.setView([report.lat, report.lng], Math.max(map.getZoom(), 17), { animate: true });
-      marker.openPopup();
-    }
+    focusReportOnMap(Number(item.dataset.reportId));
   });
 
   el.toggleRoadHealthBtn.addEventListener("click", () => {
@@ -686,8 +757,12 @@
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        el.predictLat.value = pos.coords.latitude.toFixed(6);
-        el.predictLng.value = pos.coords.longitude.toFixed(6);
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        el.predictLat.value = lat.toFixed(6);
+        el.predictLng.value = lng.toFixed(6);
+        setPickerMarker(lat, lng);
+        map.panTo([lat, lng], { animate: true });
       },
       (err) => {
         el.predictError.textContent = `GPS lookup failed: ${err.message}`;
@@ -700,6 +775,18 @@
   el.pickMapBtn.addEventListener("click", () => {
     setPickMapMode(!state.pickingMapCoords);
   });
+
+  function syncManualPickerCoords() {
+    const lat = Number.parseFloat(el.predictLat.value.trim());
+    const lng = Number.parseFloat(el.predictLng.value.trim());
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      setPickerMarker(lat, lng);
+    } else {
+      setPickerMarker(NaN, NaN);
+    }
+  }
+  el.predictLat.addEventListener("input", syncManualPickerCoords);
+  el.predictLng.addEventListener("input", syncManualPickerCoords);
 
   el.runPredictBtn.addEventListener("click", runImagePrediction);
   el.viewAnnotatedBtn.addEventListener("click", () => updatePreviewImageToggle(true));

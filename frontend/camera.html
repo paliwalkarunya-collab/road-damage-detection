@@ -3,11 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>RoadGuard CV — Live Camera Scanner</title>
+    <meta
+      name="description"
+      content="RoadGuard CV outdoor-legible mobile field camera scanner for real-time road damage segmentation and offline GPS queuing."
+    />
+    <title>RoadGuard CV | Live Field Camera Scanner</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230D0F12'/%3E%3Cpath d='M7 25L12 7M25 25L20 7M16 8v4M16 15v4M16 22v3' stroke='%23F4F3EE' stroke-width='2' stroke-linecap='square'/%3E%3Crect x='24' y='3' width='5' height='5' fill='%23D9381E'/%3E%3C/svg%3E"
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/static/style.css" />
@@ -18,21 +27,47 @@
       <video id="camera-video" autoplay playsinline muted></video>
       <canvas id="mask-canvas"></canvas>
 
-      <!-- Dismissible Field Safety Banner -->
-      <div id="safety-banner" class="safety-banner" role="alert">
-        <div>
-          <strong>Field Safety Notice:</strong> Walk strictly on the footpath or side of the road,
-          stay alert to traffic, and never operate this scanner while driving or riding.
-        </div>
-        <button type="button" class="btn" id="dismiss-safety-btn">Got It</button>
+      <!-- Optical Corner Reticles -->
+      <div class="viewfinder-reticles" aria-hidden="true">
+        <span class="reticle-corner tl"></span>
+        <span class="reticle-corner tr"></span>
+        <span class="reticle-corner bl"></span>
+        <span class="reticle-corner br"></span>
+        <span class="reticle-center"></span>
       </div>
 
-      <!-- Top HUD Chips -->
-      <div class="hud-top">
+      <!-- Stacked Top Alerts (Iframe Escape + Field Safety Notice) -->
+      <div class="hud-alert-stack">
+        <div id="iframe-banner" class="iframe-banner hidden" role="alert">
+          <div>
+            <strong>Embedded Frame Detected:</strong> Camera and GPS are often blocked inside an iframe.
+          </div>
+          <a
+            id="open-new-tab-link"
+            href="/camera"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="iframe-escape-btn"
+          >
+            Open Camera in New Tab
+          </a>
+        </div>
+
+        <div id="safety-banner" class="safety-banner" role="alert">
+          <div>
+            <strong>Field Safety Notice:</strong> Walk strictly on the footpath or side of the road,
+            stay alert to traffic, and never operate this scanner while driving or riding.
+          </div>
+          <button type="button" class="btn" id="dismiss-safety-btn">Got It</button>
+        </div>
+      </div>
+
+      <!-- Top HUD Telemetry Strip -->
+      <header class="hud-top">
         <div class="hud-pill-group">
           <a href="/" class="hud-chip">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round" />
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M15 18l-6-6 6-6" stroke-linecap="square" stroke-linejoin="miter" />
             </svg>
             <span>Dashboard</span>
           </a>
@@ -51,15 +86,15 @@
           </div>
           <div class="hud-chip mono" id="gps-chip">GPS: Locating...</div>
         </div>
-      </div>
+      </header>
 
       <!-- Live Toast Stack -->
       <div id="hud-toast-area" class="hud-toast-area" aria-live="polite"></div>
 
       <!-- Camera Error Fallback Overlay -->
-      <div id="camera-error-overlay" class="camera-error-overlay hidden">
+      <div id="camera-error-overlay" class="camera-error-overlay hidden" role="alertdialog" aria-labelledby="camera-err-title">
         <div class="camera-error-card">
-          <h2>Camera Access Unavailable</h2>
+          <h2 id="camera-err-title">Camera Access Unavailable</h2>
           <p id="camera-error-msg">
             Rear camera access requires HTTPS (or localhost) and camera permission.
           </p>
@@ -67,18 +102,27 @@
             <button type="button" class="btn btn-accent active" id="retry-camera-btn">
               Retry Camera
             </button>
-            <a href="/" class="btn" style="text-decoration: none">Back to Map</a>
+            <a
+              id="error-new-tab-link"
+              href="/camera"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="iframe-escape-btn hidden"
+            >
+              Open Camera in New Tab
+            </a>
+            <a href="/" class="btn">Back to Map</a>
           </div>
         </div>
       </div>
 
-      <!-- Bottom Translucent HUD Controls -->
+      <!-- Bottom Thumb-Friendly Outdoor HUD Dock -->
       <section class="hud-bottom" aria-label="Scanner Telemetry and Controls">
         <div class="hud-stats-row mono">
-          <span>FPS: <strong id="hud-fps" style="color: var(--text-primary)">0.0</strong></span>
-          <span>Infer: <strong id="hud-ms" style="color: var(--text-primary)">0 ms</strong></span>
-          <span>Potholes: <strong id="hud-potholes" style="color: var(--sev-severe)">0</strong></span>
-          <span>Cracks: <strong id="hud-cracks" style="color: var(--accent-cyan)">0</strong></span>
+          <span>FPS: <strong id="hud-fps" class="hud-stat-val">0.0</strong></span>
+          <span>Infer: <strong id="hud-ms" class="hud-stat-val">0 ms</strong></span>
+          <span>Potholes: <strong id="hud-potholes" class="hud-stat-pothole">0</strong></span>
+          <span>Cracks: <strong id="hud-cracks" class="hud-stat-crack">0</strong></span>
           <span class="badge none" id="hud-severity">none</span>
         </div>
 
@@ -90,7 +134,7 @@
             Auto-Report: ON
           </button>
           <button type="button" class="hud-btn-secondary" id="offline-snap-btn">
-            Capture Offline
+            Queue Snap
           </button>
           <label class="hud-slider-wrap" for="live-conf-slider">
             <span>Conf</span>

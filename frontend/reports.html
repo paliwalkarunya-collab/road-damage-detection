@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="RoadGuard CV technical evidence ledger for geotagged road damage snapshots, severity metrics, and CSV/JSON exports."
+    />
+    <title>RoadGuard CV | Saved Defect Evidence Ledger</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23111315'/%3E%3Cpath d='M7 25L12 7M25 25L20 7M16 8v4M16 15v4M16 22v3' stroke='%23F4F3EE' stroke-width='2' stroke-linecap='square'/%3E%3Crect x='24' y='3' width='5' height='5' fill='%23D9381E'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <a href="#reports-ledger" class="skip-link">Skip to reports ledger</a>
+
+    <div class="app-shell">
+      <header class="top-bar">
+        <div class="brand-group">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M4 20L9 4M20 20L15 4M12 5v3M12 11v3M12 17v3" stroke-linecap="square" />
+            </svg>
+          </div>
+          <div class="brand-text-wrap">
+            <h1 class="brand-title">RoadGuard CV | Defect Evidence Ledger</h1>
+            <p class="brand-sub">Geotagged Survey Snapshots, Privacy-Blur Counts &amp; Verification Telemetry</p>
+          </div>
+        </div>
+
+        <nav class="status-strip" aria-label="Reports Navigation">
+          <a href="/" class="btn nav-reports-btn">&larr; Back to Dashboard</a>
+          <a href="/camera" target="_blank" rel="noopener noreferrer" class="cta-camera">
+            <span>Open Live Camera Scanner</span>
+            <span class="cta-icon-circle" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M7 17L17 7M9 7h8v8" stroke-linecap="square" stroke-linejoin="miter" />
+              </svg>
+            </span>
+          </a>
+        </nav>
+      </header>
+
+      <!-- Inline Summary Strip -->
+      <section class="reports-stats-bar" aria-label="Reports Summary">
+        <div class="stat-tile">
+          <span class="stat-label">Total Reports</span>
+          <strong class="stat-value mono" id="stat-total">0</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Potholes / Cracks</span>
+          <strong class="stat-value mono" id="stat-classes">0 / 0</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">High (Severe)</span>
+          <strong class="stat-value mono severe" id="stat-high">0</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Moderate</span>
+          <strong class="stat-value mono moderate" id="stat-moderate">0</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="stat-label">Low (Minor)</span>
+          <strong class="stat-value mono minor" id="stat-low">0</strong>
+        </div>
+      </section>
+
+      <!-- Filter, Search & Export Ledger -->
+      <main id="reports-ledger" class="bezel-outer">
+        <div class="bezel-core">
+          <div class="reports-toolbar">
+            <div class="reports-filters">
+              <label class="toolbar-field" for="reports-search">
+                <span>Search</span>
+                <input
+                  type="search"
+                  id="reports-search"
+                  class="text-input"
+                  placeholder="ID, class, lat/lon, source..."
+                />
+              </label>
+              <label class="toolbar-field" for="filter-severity">
+                <span>Severity</span>
+                <select id="filter-severity" class="text-input">
+                  <option value="all">All Severities</option>
+                  <option value="severe">High (Severe)</option>
+                  <option value="moderate">Moderate</option>
+                  <option value="minor">Low (Minor)</option>
+                </select>
+              </label>
+              <label class="toolbar-field" for="filter-type">
+                <span>Damage Type</span>
+                <select id="filter-type" class="text-input">
+                  <option value="all">All Types</option>
+                  <option value="pothole">Pothole</option>
+                  <option value="crack">Crack</option>
+                </select>
+              </label>
+              <label class="toolbar-field" for="sort-reports">
+                <span>Sort By</span>
+                <select id="sort-reports" class="text-input">
+                  <option value="newest">Newest</option>
+                  <option value="severity">Highest Severity</option>
+                  <option value="confidence">Highest Confidence</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="reports-exports">
+              <button type="button" class="btn" id="reports-export-csv">Export CSV</button>
+              <button type="button" class="btn" id="reports-export-json">Export JSON</button>
+            </div>
+          </div>
+
+          <div id="reports-grid" class="reports-grid">
+            <div class="empty-state">
+              <h4>Loading defect ledger...</h4>
+              <p>Fetching saved geotagged snapshots from server storage.</p>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Snapshot Lightbox Modal -->
+    <div id="lightbox-modal" class="lightbox-modal hidden" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+      <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
+      <div class="lightbox-content">
+        <div class="lightbox-header">
+          <span class="mono" id="lightbox-title">Snapshot Preview</span>
+          <button type="button" class="btn" id="lightbox-close-btn">Close</button>
+        </div>
+        <img id="lightbox-img" alt="Full size defect snapshot" />
+      </div>
+    </div>
+
+    <script src="/static/reports.js"></script>
+  </body>
+</html>
