@@ -147,9 +147,11 @@ async def lifespan(app_instance: FastAPI):
         )
         app_instance.state.detector_error = None
     except FileNotFoundError as exc:
+        logger.error("Model weights missing at startup: %s", exc)
         app_instance.state.detector = None
         app_instance.state.detector_error = str(exc)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except Exception as exc:
+        logger.exception("Failed to load model weights at startup")
         app_instance.state.detector = None
         app_instance.state.detector_error = f"Failed to load model weights: {exc}"
 

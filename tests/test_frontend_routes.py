@@ -50,53 +50,43 @@ def test_frontend_pages_and_static_assets(tmp_path: Path, monkeypatch) -> None:
         assert client.get("/docs").status_code == 200
 
 
-def test_zerogpu_registration_failure_does_not_block_uvicorn(monkeypatch, tmp_path: Path) -> None:
+def test_zerogpu_mount_and_failure_fallback(monkeypatch, tmp_path: Path) -> None:
     fake_pt = tmp_path / "best.pt"
     fake_onnx = tmp_path / "best_416.onnx"
     fake_pt.write_bytes(b"pt")
     fake_onnx.write_bytes(b"onnx")
 
-    class _FailingDemo:
-        def __init__(self) -> None:
-            self.received_ssr_mode: object = None
-
+    class _DummyBlocks:
         def __enter__(self):
             return self
 
         def __exit__(self, *_args) -> None:
             return None
 
-        def launch(
-            self,
-            *,
-            server_name: str,
-            server_port: int,
-            prevent_thread_lock: bool,
-            quiet: bool,
-            ssr_mode: bool = True,
-        ) -> None:
-            self.received_ssr_mode = ssr_mode
-            assert server_name == "127.0.0.1"
-            assert server_port == 7861
-            assert prevent_thread_lock is True
-            assert quiet is True
-            raise RuntimeError(
-                "Couldn't start the app because 'http://127.0.0.1:7861/gradio_api/startup-events' failed (code 500)"
-            )
+    mounted_sentinel = object()
+    gpu_decorated_calls: list[int] = []
 
-        def close(self) -> None:
-            pass
+    def _fake_gpu(duration: int = 1):
+        gpu_decorated_calls.append(duration)
+        return lambda fn: fn
 
-    failing_demo = _FailingDemo()
-    fake_btn = MagicMock()
+    def _fake_mount(fastapi_app, demo, *, path: str, ssr_mode: bool = True):
+        assert fastapi_app is app_module.app
+        assert isinstance(demo, _DummyBlocks)
+        assert path == "/gradio"
+        assert ssr_mode is False
+        return mounted_sentinel
+
     fake_gradio = SimpleNamespace(
-        Blocks=lambda: failing_demo,
-        Button=lambda *_a, **_kw: fake_btn,
+        Blocks=lambda: _DummyBlocks(),
+        Button=lambda *_a, **_kw: MagicMock(),
         Textbox=lambda *_a, **_kw: MagicMock(),
+        mount_gradio_app=_fake_mount,
     )
-    fake_spaces = SimpleNamespace(GPU=lambda duration=1: (lambda fn: fn))
+    fake_spaces = SimpleNamespace(GPU=_fake_gpu)
 
     monkeypatch.setenv("SPACE_ID", "KARU12/road-damage-detection")
+    monkeypatch.setenv("SPACES_ZERO_GPU", "true")
     monkeypatch.delenv("PORT", raising=False)
     monkeypatch.setattr(root_app, "spaces", fake_spaces)
     monkeypatch.setitem(sys.modules, "gradio", fake_gradio)
@@ -106,5 +96,17 @@ def test_zerogpu_registration_failure_does_not_block_uvicorn(monkeypatch, tmp_pa
         patch.object(root_app.uvicorn, "run") as mock_run,
     ):
         root_app.main()
-        assert failing_demo.received_ssr_mode is False
-        mock_run.assert_called_once_with("backend.app:app", host="0.0.0.0", port=7860)
+        assert gpu_decorated_calls == [1]
+        mock_run.assert_called_once_with(mounted_sentinel, host="0.0.0.0", port=7860)
+
+    # Also verify graceful fallback to pure FastAPI if mount_gradio_app raises
+    def _failing_mount(*_args, **_kwargs):
+        raise RuntimeError("simulated mount error")
+
+    fake_gradio.mount_gradio_app = _failing_mount
+    with (
+        patch.object(root_app, "ensure_models", return_value=(fake_pt, fake_onnx)),
+        patch.object(root_app.uvicorn, "run") as mock_run,
+    ):
+        root_app.main()
+        mock_run.assert_called_once_with(app_module.app, host="0.0.0.0", port=7860)

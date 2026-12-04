@@ -1,16 +1,16 @@
-FROM python:3.11-slim-bookworm
+FROM python:3.11-slim
 
-# System libraries required by OpenCV / ONNX Runtime and container healthchecks
+# System libraries required by OpenCV (Bookworm/Trixie compatible) and healthchecks
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 \
     libglib2.0-0 \
     curl \
+    && (apt-get install -y --no-install-recommends libgl1 || apt-get install -y --no-install-recommends libgl1-mesa-glx) \
     && rm -rf /var/lib/apt/lists/*
 
-# Hugging Face Spaces requires non-root UID 1000
+# Non-root UID 1000 for Hugging Face Docker compatibility
 RUN useradd -m -u 1000 user
 
-ENV HOME=/home/user \
+ENV HOME=/tmp \
     PATH="/home/user/.local/bin:$PATH" \
     OMP_NUM_THREADS=2 \
     ORT_NUM_THREADS=2 \
@@ -33,7 +33,8 @@ COPY --chown=user:user scripts/download_models.py /app/scripts/download_models.p
 COPY --chown=user:user REQUIREMENTS.md /app/REQUIREMENTS.md
 
 RUN mkdir -p /app/models/yolov8s_seg_v1 /app/data/snapshots /tmp/Ultralytics && \
-    chown -R user:user /app /tmp/Ultralytics
+    chown -R user:user /app /tmp/Ultralytics && \
+    chmod -R 777 /app /tmp/Ultralytics
 
 USER user
 
