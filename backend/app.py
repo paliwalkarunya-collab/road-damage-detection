@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import inspect
 import json
 import logging
 import os
@@ -158,11 +159,16 @@ async def lifespan(app_instance: FastAPI):
     yield
 
 
+_fastapi_kwargs: dict[str, Any] = {}
+if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+    _fastapi_kwargs["telemetry"] = {"logs": False}
+
 app = FastAPI(
     title="Real-Time Pothole & Crack Detection API",
     version="1.0.0",
     description="YOLOv8s-seg inference, live phone WebSocket streaming, and GPS deduplicated reporting.",
     lifespan=lifespan,
+    **_fastapi_kwargs,
 )
 
 app.add_middleware(
