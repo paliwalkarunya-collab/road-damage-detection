@@ -1,12 +1,19 @@
-/* RoadGuard CV — Live Rear Camera Scanner (>= 5 FPS WebSocket Streaming + Offline Queue) */
+/* RoadGuard CV — Live Rear Camera Scanner (>= 5 FPS WebSocket + IndexedDB Offline Mode) */
 
 (() => {
   "use strict";
 
-  const OFFLINE_QUEUE_KEY = "roadguard_offline_queue_v1";
-  const MAX_OFFLINE_ITEMS = 25;
+  const OFFLINE_DB_NAME = "roadguard_offline_db";
+  const OFFLINE_DB_VERSION = 1;
+  const OFFLINE_STORE_NAME = "offline_reports";
+  const MAX_OFFLINE_ITEMS = 50;
+  const OFFLINE_CAPTURE_INTERVAL_MS = 5000;
+  const OFFLINE_DEDUP_METERS = 10.0;
+  const EARTH_RADIUS_M = 6371000;
+
   const CAPTURE_MAX_DIM = 416;
   const JPEG_QUALITY = 0.60;
+  const OFFLINE_JPEG_QUALITY = 0.72;
   const INFLIGHT_TIMEOUT_MS = 4000;
 
   const CLASS_STYLES = {
@@ -32,6 +39,9 @@
     lastReportToastAt: 0,
     lastDedupToastAt: 0,
     isFlushingQueue: false,
+    offlineTimer: null,
+    lastOfflineCoords: null,
+    syncedHideTimer: null,
   };
 
   const el = {
@@ -41,7 +51,9 @@
     dismissSafetyBtn: document.getElementById("dismiss-safety-btn"),
     wsLiveDot: document.getElementById("ws-live-dot"),
     wsLiveText: document.getElementById("ws-live-text"),
-    offlineSyncBadge: document.getElementById("offline-sync-badge"),
+    offlineQueueChip: document.getElementById("offline-queue-chip"),
+    offlineQueueText: document.getElementById("offline-queue-text"),
+    syncNowBtn: document.getElementById("sync-now-btn"),
     gpsChip: document.getElementById("gps-chip"),
     toastArea: document.getElementById("hud-toast-area"),
     cameraErrorOverlay: document.getElementById("camera-error-overlay"),
@@ -74,6 +86,22 @@
     setTimeout(() => {
       node.remove();
     }, 2600);
+  }
+
+  function haversineMeters(lat1, lng1, lat2, lng2) {
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const phi1 = toRad(lat1);
+    const phi2 = toRad(lat2);
+    const dPhi = toRad(lat2 - lat1);
+    const dLambda = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dPhi / 2) ** 2 +
+      Math.cos(phi1) * Math.cos(phi2) * Math.sin(dLambda / 2) ** 2;
+    return EARTH_RADIUS_M * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  }
+
+  function isOfflineMode() {
+    return !navigator.onLine || !state.ws || state.ws.readyState !== WebSocket.OPEN;
   }
 
   // Wake Lock Safeguard
@@ -182,7 +210,6 @@
         ctx.strokeRect(rx, ry, rw, rh);
       }
 
-      // Label tag near top-left of bbox_norm or first polygon vertex
       const anchorX = Array.isArray(poly.bbox_norm)
         ? offsetX + poly.bbox_norm[0] * renderedW
         : offsetX + (points[0]?.[0] || 0.05) * renderedW;
@@ -202,11 +229,10 @@
     }
   }
 
-  // Capture offscreen compressed JPEG (max 416px)
-  function captureFrameDataUrl() {
+  function drawVideoToOffscreen() {
     const vw = el.video.videoWidth;
     const vh = el.video.videoHeight;
-    if (!vw || !vh) return null;
+    if (!vw || !vh) return false;
 
     const scale = Math.min(1, CAPTURE_MAX_DIM / Math.max(vw, vh));
     const targetW = Math.max(1, Math.round(vw * scale));
@@ -218,93 +244,240 @@
     }
 
     offscreenCtx.drawImage(el.video, 0, 0, targetW, targetH);
+    return true;
+  }
+
+  function captureFrameDataUrl() {
+    if (!drawVideoToOffscreen()) return null;
     return offscreenCanvas.toDataURL("image/jpeg", JPEG_QUALITY);
   }
 
-  // Offline Queue Management
-  function readOfflineQueue() {
+  function captureFrameBlob() {
+    return new Promise((resolve) => {
+      if (!drawVideoToOffscreen()) {
+        resolve(null);
+        return;
+      }
+      offscreenCanvas.toBlob((blob) => resolve(blob), "image/jpeg", OFFLINE_JPEG_QUALITY);
+    });
+  }
+
+  // IndexedDB Queue Helpers (store: offline_reports, max 50 items)
+  function openOfflineDb() {
+    return new Promise((resolve, reject) => {
+      if (!("indexedDB" in window)) {
+        reject(new Error("IndexedDB not supported"));
+        return;
+      }
+      const req = indexedDB.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(OFFLINE_STORE_NAME)) {
+          db.createObjectStore(OFFLINE_STORE_NAME, { keyPath: "id" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("Failed to open IndexedDB"));
+    });
+  }
+
+  async function getAllOfflineReports() {
+    const db = await openOfflineDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STORE_NAME, "readonly");
+      const store = tx.objectStore(OFFLINE_STORE_NAME);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const items = Array.isArray(req.result) ? req.result : [];
+        items.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+        resolve(items);
+      };
+      req.onerror = () => reject(req.error || new Error("IndexedDB read failed"));
+    });
+  }
+
+  async function addOfflineReport(record) {
+    const existing = await getAllOfflineReports();
+    const db = await openOfflineDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STORE_NAME, "readwrite");
+      const store = tx.objectStore(OFFLINE_STORE_NAME);
+      if (existing.length >= MAX_OFFLINE_ITEMS) {
+        const dropCount = existing.length - MAX_OFFLINE_ITEMS + 1;
+        for (let i = 0; i < dropCount; i += 1) {
+          store.delete(existing[i].id);
+        }
+      }
+      store.put(record);
+      tx.oncomplete = () => resolve(Math.min(MAX_OFFLINE_ITEMS, existing.length + 1));
+      tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed"));
+    });
+  }
+
+  async function deleteOfflineReport(id) {
+    const db = await openOfflineDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STORE_NAME, "readwrite");
+      tx.objectStore(OFFLINE_STORE_NAME).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("IndexedDB delete failed"));
+    });
+  }
+
+  async function refreshOfflineBadge() {
     try {
-      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      const items = await getAllOfflineReports();
+      const count = items.length;
+      clearTimeout(state.syncedHideTimer);
+      el.offlineQueueChip.classList.remove("synced");
+      if (count > 0) {
+        el.offlineQueueChip.classList.remove("hidden");
+        el.offlineQueueText.textContent = `Offline Queue: ${count} pending`;
+        el.syncNowBtn.classList.remove("hidden");
+      } else {
+        el.offlineQueueChip.classList.add("hidden");
+        el.syncNowBtn.classList.add("hidden");
+      }
     } catch {
-      return [];
+      el.offlineQueueChip.classList.add("hidden");
     }
   }
 
-  function writeOfflineQueue(items) {
-    try {
-      localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(items));
-    } catch {
-      showToast("Local storage full — sync online to free space", "dedup");
+  async function queueOfflineCapture(isAutoTick = false) {
+    if (isAutoTick && state.lat != null && state.lng != null && state.lastOfflineCoords) {
+      const dist = haversineMeters(
+        state.lastOfflineCoords.lat,
+        state.lastOfflineCoords.lon,
+        state.lat,
+        state.lng
+      );
+      if (dist < OFFLINE_DEDUP_METERS) {
+        return;
+      }
     }
-    updateOfflineBadge(items.length);
-  }
 
-  function updateOfflineBadge(count) {
-    if (count > 0) {
-      el.offlineSyncBadge.classList.remove("hidden");
-      el.offlineSyncBadge.textContent = `Pending Offline Sync (${count})`;
-    } else {
-      el.offlineSyncBadge.classList.add("hidden");
-    }
-  }
-
-  function queueOfflineSnap() {
-    const dataUrl = captureFrameDataUrl();
-    if (!dataUrl) {
-      showToast("Camera frame not ready yet", "dedup");
+    const blob = await captureFrameBlob();
+    if (!blob) {
+      if (!isAutoTick) showToast("Camera frame not ready yet", "dedup");
       return;
     }
-    const queue = readOfflineQueue();
-    if (queue.length >= MAX_OFFLINE_ITEMS) {
-      queue.shift();
-    }
-    queue.push({
-      image_base64: dataUrl,
+
+    const record = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      imageBlob: blob,
       lat: state.lat,
-      lng: state.lng,
+      lon: state.lng,
       timestamp: new Date().toISOString(),
       conf: state.conf,
-    });
-    writeOfflineQueue(queue);
-    showToast(`Saved offline snap (${queue.length} pending)`, "info");
+    };
+
+    try {
+      const count = await addOfflineReport(record);
+      if (state.lat != null && state.lng != null) {
+        state.lastOfflineCoords = { lat: state.lat, lon: state.lng };
+      }
+      await refreshOfflineBadge();
+      showToast(
+        isAutoTick
+          ? `Offline capture saved (${count} pending)`
+          : `Captured offline (${count} pending)`,
+        "info"
+      );
+    } catch {
+      showToast("Could not save offline report locally", "dedup");
+    }
+  }
+
+  function updateOfflineCaptureLoop() {
+    const offlineNow = isOfflineMode();
+    el.offlineSnapBtn.classList.toggle("offline-ready", offlineNow);
+
+    if (offlineNow) {
+      setWsChip(
+        "warn",
+        state.isScanning ? "Offline Capture Mode (5s)" : "Offline: Ready to Queue"
+      );
+    } else if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      setWsChip("ok pulse", "WS: Connected");
+    }
+
+    if (state.isScanning && offlineNow) {
+      if (!state.offlineTimer) {
+        clearMaskOverlay();
+        el.hudFps.textContent = "OFF";
+        state.offlineTimer = setInterval(() => {
+          if (state.isScanning && isOfflineMode()) {
+            queueOfflineCapture(true);
+          }
+        }, OFFLINE_CAPTURE_INTERVAL_MS);
+      }
+    } else if (state.offlineTimer) {
+      clearInterval(state.offlineTimer);
+      state.offlineTimer = null;
+    }
   }
 
   async function flushOfflineQueue() {
     if (state.isFlushingQueue || !navigator.onLine) return;
-    const queue = readOfflineQueue();
-    if (queue.length === 0) return;
+    let items = [];
+    try {
+      items = await getAllOfflineReports();
+    } catch {
+      return;
+    }
+    if (items.length === 0) return;
 
     state.isFlushingQueue = true;
-    const remaining = [];
+    clearTimeout(state.syncedHideTimer);
+    el.offlineQueueChip.classList.remove("hidden", "synced");
+    el.syncNowBtn.classList.add("hidden");
+
+    const total = items.length;
     let syncedCount = 0;
 
-    for (let i = 0; i < queue.length; i += 1) {
-      const item = queue[i];
+    for (let i = 0; i < total; i += 1) {
+      const item = items[i];
+      el.offlineQueueText.textContent = `Syncing ${i + 1}/${total}...`;
+
       try {
-        const resp = await fetch("/reports/sync", {
+        const params = new URLSearchParams({
+          save_report: "true",
+          conf: String(item.conf ?? state.conf),
+        });
+        if (item.lat !== null && item.lat !== undefined) params.set("lat", String(item.lat));
+        if (item.lon !== null && item.lon !== undefined) params.set("lon", String(item.lon));
+        if (item.timestamp) params.set("timestamp", String(item.timestamp));
+
+        const formData = new FormData();
+        formData.append("file", item.imageBlob, "offline_capture.jpg");
+
+        const resp = await fetch(`/predict?${params.toString()}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(item),
+          body: formData,
         });
         if (!resp.ok) {
-          remaining.push(...queue.slice(i));
-          break;
+          throw new Error(`HTTP ${resp.status}`);
         }
-        const data = await resp.json();
-        if (data.accepted) syncedCount += 1;
+        await deleteOfflineReport(item.id);
+        syncedCount += 1;
       } catch {
-        remaining.push(...queue.slice(i));
-        break;
+        state.isFlushingQueue = false;
+        await refreshOfflineBadge();
+        showToast("Sync paused — remaining items kept in queue", "dedup");
+        return;
       }
     }
 
-    writeOfflineQueue(remaining);
     state.isFlushingQueue = false;
-    if (syncedCount > 0) {
-      showToast(`Synced ${syncedCount} offline report(s)`, "logged");
-    }
+    el.offlineQueueChip.classList.remove("hidden");
+    el.offlineQueueChip.classList.add("synced");
+    el.offlineQueueText.textContent = `Synced ${syncedCount} offline report${syncedCount === 1 ? "" : "s"}`;
+    el.syncNowBtn.classList.add("hidden");
+    showToast(`Synced ${syncedCount} offline report(s)`, "logged");
+
+    state.syncedHideTimer = setTimeout(() => {
+      refreshOfflineBadge();
+    }, 4000);
   }
 
   // Camera Initialization
@@ -395,7 +568,7 @@
 
   function sendNextFrameIfReady() {
     if (!state.isScanning || state.inFlight) return;
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    if (isOfflineMode()) return;
 
     const frameDataUrl = captureFrameDataUrl();
     if (!frameDataUrl) {
@@ -433,7 +606,7 @@
 
     ws.onopen = () => {
       state.wsReconnectAttempt = 0;
-      setWsChip("ok pulse", "WS: Connected");
+      updateOfflineCaptureLoop();
       flushOfflineQueue();
       if (state.isScanning) {
         releaseInFlightAndPump();
@@ -477,7 +650,7 @@
     ws.onclose = () => {
       clearTimeout(state.inFlightTimer);
       state.inFlight = false;
-      setWsChip("warn", "WS: Offline / Reconnecting");
+      updateOfflineCaptureLoop();
       const delayMs = Math.min(12000, 1000 * 2 ** state.wsReconnectAttempt);
       state.wsReconnectAttempt += 1;
       setTimeout(connectLiveWs, delayMs);
@@ -501,10 +674,13 @@
       el.scanToggleBtn.textContent = "Pause Scan";
       el.scanToggleBtn.classList.remove("paused");
       requestWakeLock();
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-        showToast("Offline mode: tap Queue Snap to save locally", "dedup");
+      updateOfflineCaptureLoop();
+      if (isOfflineMode()) {
+        showToast("Offline Capture Mode active (saving every 5s)", "dedup");
+        queueOfflineCapture(true);
+      } else {
+        sendNextFrameIfReady();
       }
-      sendNextFrameIfReady();
     } else {
       el.scanToggleBtn.textContent = "Start Scan";
       el.scanToggleBtn.classList.add("paused");
@@ -512,6 +688,7 @@
       state.inFlight = false;
       state.frameTimestamps = [];
       el.hudFps.textContent = "0.0";
+      updateOfflineCaptureLoop();
       clearMaskOverlay();
       releaseWakeLock();
     }
@@ -523,8 +700,8 @@
     el.autoreportBtn.textContent = state.autoReport ? "Auto-Report: ON" : "Auto-Report: OFF";
   });
 
-  el.offlineSnapBtn.addEventListener("click", queueOfflineSnap);
-  el.offlineSyncBadge.addEventListener("click", flushOfflineQueue);
+  el.offlineSnapBtn.addEventListener("click", () => queueOfflineCapture(false));
+  el.syncNowBtn.addEventListener("click", flushOfflineQueue);
 
   el.liveConfSlider.addEventListener("input", () => {
     state.conf = Number(el.liveConfSlider.value);
@@ -534,10 +711,15 @@
   el.video.addEventListener("loadedmetadata", syncCanvasResolution);
   window.addEventListener("resize", syncCanvasResolution);
   window.addEventListener("orientationchange", () => setTimeout(syncCanvasResolution, 180));
-  window.addEventListener("online", flushOfflineQueue);
+  window.addEventListener("online", () => {
+    updateOfflineCaptureLoop();
+    flushOfflineQueue();
+  });
+  window.addEventListener("offline", updateOfflineCaptureLoop);
 
   // Startup
-  updateOfflineBadge(readOfflineQueue().length);
+  refreshOfflineBadge();
+  updateOfflineCaptureLoop();
   startCamera();
   startGpsWatch();
   connectLiveWs();

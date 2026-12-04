@@ -43,9 +43,12 @@
         </div>
 
         <div class="hud-pill-group">
-          <button type="button" class="hud-chip offline-badge hidden" id="offline-sync-badge">
-            Pending Offline Sync (0)
-          </button>
+          <div class="hud-chip offline-badge hidden" id="offline-queue-chip">
+            <span id="offline-queue-text">Offline Queue: 0 pending</span>
+            <button type="button" class="offline-sync-btn hidden" id="sync-now-btn">
+              Sync Now
+            </button>
+          </div>
           <div class="hud-chip mono" id="gps-chip">GPS: Locating...</div>
         </div>
       </div>
@@ -87,7 +90,7 @@
             Auto-Report: ON
           </button>
           <button type="button" class="hud-btn-secondary" id="offline-snap-btn">
-            Queue Snap
+            Capture Offline
           </button>
           <label class="hud-slider-wrap" for="live-conf-slider">
             <span>Conf</span>

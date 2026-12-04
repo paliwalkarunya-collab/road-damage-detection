@@ -37,8 +37,15 @@ Live Dashboard (/, Leaflet 1.9.4 + Vanilla HTML/CSS/JS)
   └─► Hydrates via GET /reports + real-time pin updates via WS /ws/dashboard + Road Health Polylines
 ```
 
-- **Frontend:** Vanilla HTML/CSS/JS with Leaflet 1.9.4 CDN (no Node/npm build step), severity-colored pins (`minor` `< 1.5%`, `moderate` `1.5%–5.0%`, `severe` `> 5.0%` or `>= 3` potholes), toggleable Road Health corridor polylines, CSV/JSON export, and mobile safeguards (`autoplay playsinline muted`, `navigator.wakeLock`, `100dvh`, `localStorage` offline queue).
-- **Backend:** FastAPI + Uvicorn serving static assets, `POST /predict`, `GET/DELETE /reports`, `POST /reports/sync`, `GET /health`, `GET /metrics`, `WS /ws/live`, and `WS /ws/dashboard`.
+- **Frontend:** Vanilla HTML/CSS/JS with Leaflet 1.9.4 CDN (no Node/npm build step), severity-colored pins (`minor` `< 1.5%`, `moderate` `1.5%–5.0%`, `severe` `> 5.0%` or `>= 3` potholes), toggleable Road Health corridor polylines, CSV/JSON export, and mobile safeguards (`autoplay playsinline muted`, `navigator.wakeLock`, `100dvh`, IndexedDB offline queue).
+- **Backend:** FastAPI + Uvicorn serving static assets, `POST /predict` (with privacy blur & optional `save_report`), `GET/DELETE /reports`, `POST /reports/sync`, `GET /health`, `GET /metrics`, `WS /ws/live`, and `WS /ws/dashboard`.
+
+## Bonus Features Implemented
+
+- **Mobile-Friendly UI:** Responsive dark-slate dashboard (`/`) and full-viewport mobile scanner (`/camera`) using `100dvh`, `playsinline` rear camera stream, screen Wake Lock, and safe-area HUD spacing.
+- **Road Health Map:** Toggleable Leaflet polyline layer connecting sequential GPS reports (`< 150 m` apart) colored by worst endpoint severity (`minor`, `moderate`, `severe`) to visualize damaged road corridors.
+- **Offline Mode (IndexedDB Queue & Auto-Sync):** When offline or disconnected during a scan, `/camera` switches to Offline Capture Mode (saving JPEG blobs + GPS every `5 s` with `10 m` spatial dedup into IndexedDB `offline_reports`, capped at `50` items, plus manual **Capture Offline**), displays an **Offline Queue** pill + **Sync Now** button, and auto-flushes sequentially to `POST /predict?save_report=true` upon reconnect.
+- **Privacy Blur:** [backend/privacy.py](backend/privacy.py) runs OpenCV Haar cascades (`haarcascade_frontalface_default.xml` & `haarcascade_russian_plate_number.xml`) with Gaussian blur (`>= 31px` odd kernel) on faces and vehicle license plates *after* YOLOv8s-seg inference and *before* saving snapshots or returning `/predict` previews.
 
 ## Datasets & Licences
 

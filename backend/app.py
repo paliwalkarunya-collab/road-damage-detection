@@ -262,9 +262,13 @@ async def predict(
     conf: Annotated[float, Query(ge=0.01, le=1.0)] = 0.25,
     lat: Annotated[float | None, Query(ge=-90.0, le=90.0)] = None,
     lng: Annotated[float | None, Query(ge=-180.0, le=180.0)] = None,
+    lon: Annotated[float | None, Query(ge=-180.0, le=180.0)] = None,
+    save_report: Annotated[bool, Query()] = False,
+    timestamp: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
-    """Run high-resolution 640px segmentation on an uploaded image."""
+    """Run high-resolution 640px segmentation on an uploaded image (optionally logging report)."""
     detector = _get_detector(app)
+    effective_lng = lng if lng is not None else lon
 
     if file.content_type and not (
         file.content_type.startswith("image/")
@@ -284,13 +288,68 @@ async def predict(
         logger.exception("Image prediction failed")
         raise HTTPException(status_code=500, detail=f"Inference failed: {exc}") from exc
 
-    return {
+    response_payload: dict[str, Any] = {
         "detections": result["detections"],
         "severity": result["severity"],
         "summary": result["summary"],
-        "coordinates": {"lat": lat, "lng": lng},
+        "coordinates": {"lat": lat, "lng": effective_lng},
+        "privacy_blur": result.get("privacy_blur", {"faces_blurred": 0, "plates_blurred": 0}),
         "annotated_image_base64": result["annotated_image_base64"],
     }
+
+    if save_report:
+        guard = _get_guard(app)
+        dashboard_manager: ConnectionManager = app.state.dashboard_manager
+        detections = result["detections"]
+        if not detections:
+            response_payload.update(
+                {
+                    "report_created": False,
+                    "dedup_skipped": False,
+                    "report": None,
+                }
+            )
+        else:
+            primary_cls, primary_conf = select_primary_damage(detections)
+            summary = result["summary"]
+
+            def _build_snapshot(b64_img: str = result["annotated_image_base64"]) -> bytes:
+                return base64.b64decode(b64_img)
+
+            created_report = await asyncio.to_thread(
+                guard.create_report_if_unique,
+                primary_cls,
+                summary["severity"],
+                primary_conf,
+                summary["total_damage_pct"],
+                summary["pothole_count"],
+                summary["crack_count"],
+                lat,
+                effective_lng,
+                _build_snapshot,
+                timestamp,
+            )
+            if created_report is not None:
+                await dashboard_manager.broadcast(
+                    {"event": "new_report", "report": created_report}
+                )
+                response_payload.update(
+                    {
+                        "report_created": True,
+                        "dedup_skipped": False,
+                        "report": created_report,
+                    }
+                )
+            else:
+                response_payload.update(
+                    {
+                        "report_created": False,
+                        "dedup_skipped": True,
+                        "report": None,
+                    }
+                )
+
+    return response_payload
 
 
 @app.websocket("/ws/live")

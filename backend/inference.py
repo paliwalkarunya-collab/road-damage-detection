@@ -17,6 +17,8 @@ import torch
 from PIL import Image, ImageOps, UnidentifiedImageError
 from ultralytics import YOLO
 
+from backend.privacy import blur_sensitive_regions
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PT_WEIGHTS = REPO_ROOT / "models" / "yolov8s_seg_v1" / "best.pt"
 DEFAULT_ONNX_WEIGHTS = REPO_ROOT / "models" / "yolov8s_seg_v1" / "best_416.onnx"
@@ -300,7 +302,9 @@ class RoadDamageDetector:
         total_damage_pct = round(float(union_mask.sum() / total_pixels * 100.0), 4)
         severity = compute_severity(len(detections), pothole_count, total_damage_pct)
 
-        annotated_bgr = _draw_detections_on_image(bgr_img, detections)
+        # Inference ran on untouched original frame; blur faces/plates before drawing preview
+        blurred_bgr, privacy_blur = blur_sensitive_regions(bgr_img)
+        annotated_bgr = _draw_detections_on_image(blurred_bgr, detections)
         annotated_b64 = base64.b64encode(_encode_jpeg(annotated_bgr, quality=88)).decode("ascii")
 
         return {
@@ -313,6 +317,7 @@ class RoadDamageDetector:
                 "severity": severity,
                 "inference_ms": inference_ms,
             },
+            "privacy_blur": privacy_blur,
             "annotated_image_base64": annotated_b64,
         }
 
@@ -411,7 +416,8 @@ class RoadDamageDetector:
         frame_bytes: bytes,
         detections: list[dict[str, Any]],
     ) -> bytes:
-        """Render semi-transparent masks and labels onto raw frame JPEG for saved reports."""
+        """Apply privacy blur to faces/plates, draw masks/labels, and encode JPEG for saved reports."""
         bgr_img = _decode_image_bytes(frame_bytes, apply_exif=False)
-        annotated_bgr = _draw_detections_on_image(bgr_img, detections)
+        blurred_bgr, _ = blur_sensitive_regions(bgr_img)
+        annotated_bgr = _draw_detections_on_image(blurred_bgr, detections)
         return _encode_jpeg(annotated_bgr, quality=88)

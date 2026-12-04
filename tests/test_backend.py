@@ -12,8 +12,10 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import backend.app as app_module
+import backend.privacy as privacy_module
 from backend.dedup import DeduplicationGuard, haversine_distance_m
 from backend.inference import RoadDamageDetector, compute_severity
+from backend.privacy import blur_sensitive_regions
 
 
 def _make_dummy_jpeg(width: int = 416, height: int = 416) -> bytes:
@@ -367,3 +369,80 @@ def test_zerogpu_forces_cpu_and_handles_large_and_corrupt_exif_images(
         assert err_resp.status_code == 500
         assert err_resp.headers["content-type"].startswith("application/json")
         assert "simulated backend error" in err_resp.json()["detail"]
+
+
+def test_privacy_blur_and_predict_save_report(tmp_path: Path, monkeypatch) -> None:
+    # Blank frame passes through cleanly without errors
+    blank = np.full((120, 160, 3), 95, dtype=np.uint8)
+    out_blank, counts_blank = blur_sensitive_regions(blank)
+    assert out_blank.shape == blank.shape
+    assert out_blank.dtype == blank.dtype
+    assert counts_blank == {"faces_blurred": 0, "plates_blurred": 0}
+
+    # Verify Gaussian blur executes cleanly when cascades detect regions
+    synthetic = np.full((120, 160, 3), 20, dtype=np.uint8)
+    synthetic[20:60, 30:70] = 240  # high-contrast square for face ROI
+    synthetic[70:100, 80:140] = 250  # high-contrast rectangle for plate ROI
+
+    class _FakeCascade:
+        def __init__(self, boxes: list[tuple[int, int, int, int]]) -> None:
+            self._boxes = boxes
+
+        def empty(self) -> bool:
+            return False
+
+        def detectMultiScale(self, *_args, **_kwargs):
+            return np.array(self._boxes, dtype=np.int32)
+
+    monkeypatch.setattr(privacy_module, "FACE_CASCADE", _FakeCascade([(20, 10, 60, 60)]))
+    monkeypatch.setattr(privacy_module, "PLATE_CASCADE", _FakeCascade([(70, 65, 80, 45)]))
+
+    blurred, counts = blur_sensitive_regions(synthetic)
+    assert counts == {"faces_blurred": 1, "plates_blurred": 1}
+    assert blurred.shape == synthetic.shape
+    assert not np.array_equal(blurred, synthetic)
+
+    # Verify POST /predict supports privacy_blur + save_report=true + lon alias
+    monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "save_predict.db")
+    monkeypatch.setattr(app_module, "SNAPSHOTS_DIR", tmp_path / "snapshots")
+    jpeg_bytes = _make_dummy_jpeg(416, 416)
+    b64_frame = base64.b64encode(jpeg_bytes).decode("ascii")
+
+    mocked_pred = {
+        "detections": [
+            {
+                "class_name": "pothole",
+                "confidence": 0.91,
+                "area_pct": 2.2,
+                "bbox": [40.0, 40.0, 180.0, 180.0],
+                "polygon": [[0.1, 0.1], [0.43, 0.1], [0.43, 0.43]],
+            }
+        ],
+        "severity": "moderate",
+        "summary": {
+            "pothole_count": 1,
+            "crack_count": 0,
+            "total_damage_pct": 2.2,
+            "severity": "moderate",
+            "inference_ms": 15.0,
+        },
+        "privacy_blur": {"faces_blurred": 1, "plates_blurred": 0},
+        "annotated_image_base64": b64_frame,
+    }
+
+    with (
+        TestClient(app_module.app) as client,
+        patch.object(RoadDamageDetector, "predict_image", return_value=mocked_pred),
+    ):
+        resp = client.post(
+            "/predict?save_report=true&lat=21.1458&lon=79.0882&timestamp=2026-12-05T01:00:00Z",
+            files={"file": ("offline_capture.jpg", jpeg_bytes, "image/jpeg")},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["privacy_blur"] == {"faces_blurred": 1, "plates_blurred": 0}
+        assert data["coordinates"] == {"lat": 21.1458, "lng": 79.0882}
+        assert data["report_created"] is True
+        assert data["report"]["lat"] == 21.1458
+        assert data["report"]["lng"] == 79.0882
+        assert client.get("/reports").json()["count"] == 1
